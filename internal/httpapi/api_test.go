@@ -60,7 +60,7 @@ func newHarness(t *testing.T) *harness {
 		DefaultPullLimit: 2, MaxPullLimit: 10,
 	}
 	u := mkUser(t, st, "alice", "password123")
-	token, err := st.CreateAPIToken(context.Background(), u.ID, "test")
+	token, err := st.CreateAPIToken(context.Background(), u.ID, domain.NewTokenName("test"))
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
@@ -153,7 +153,7 @@ func TestVaultOwnershipIsolation(t *testing.T) {
 
 	// bob (different account/token) must not access alice's vault.
 	bob := mkUser(t, h.store, "bob", "password123")
-	bobToken, _ := h.store.CreateAPIToken(context.Background(), bob.ID, "t")
+	bobToken, _ := h.store.CreateAPIToken(context.Background(), bob.ID, domain.NewTokenName("t"))
 	resp = h.do("GET", opsPath()+"?since=0", nil, bobToken)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("bob access: want 403, got %d", resp.StatusCode)

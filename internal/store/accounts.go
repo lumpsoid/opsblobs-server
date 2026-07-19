@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
+
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -63,7 +65,7 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (*U
 
 // CreateSession issues a random session token; only its hash is stored.
 func (s *Store) CreateSession(ctx context.Context, userID int64, ttl time.Duration) (string, error) {
-	raw, err := randomToken(32)
+	raw, err := randomToken(domain.SessionTokenRandomBytes)
 	if err != nil {
 		return "", err
 	}
@@ -108,26 +110,22 @@ func (s *Store) DeleteSession(ctx context.Context, raw string) error {
 
 // ── API tokens ────────────────────────────────────────────────────────────────
 
-const tokenDisplayPrefix = "vsk_"
-
 // CreateAPIToken mints a Bearer token for a user and returns the plaintext
-// once. Only the SHA-256 of the token is persisted.
-func (s *Store) CreateAPIToken(ctx context.Context, userID int64, name string) (plaintext string, err error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = "token"
-	}
-	body, err := randomToken(24)
+// once. Only the SHA-256 of the token is persisted. The name arrives already
+// resolved (domain.NewTokenName), and the credential format follows the named
+// domain policy — this method makes no format decisions of its own.
+func (s *Store) CreateAPIToken(ctx context.Context, userID int64, name TokenName) (plaintext string, err error) {
+	body, err := randomToken(domain.APITokenRandomBytes)
 	if err != nil {
 		return "", err
 	}
-	plaintext = tokenDisplayPrefix + body
-	prefix := plaintext[:min(len(plaintext), 12)]
+	plaintext = domain.APITokenDisplayPrefix + body
+	prefix := plaintext[:min(len(plaintext), domain.APITokenPrefixLen)]
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO api_tokens(user_id, name, token_hash, prefix, created_at) VALUES(?,?,?,?,?)`,
-		userID, name, hashToken(plaintext), prefix, nowMS())
+		userID, name.String(), hashToken(plaintext), prefix, nowMS())
 	if err != nil {
 		return "", err
 	}

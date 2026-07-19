@@ -264,7 +264,7 @@ func (web *Web) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	plaintext, err := web.tokens.CreateAPIToken(r.Context(), user.ID, r.FormValue("name"))
+	plaintext, err := web.tokens.CreateAPIToken(r.Context(), user.ID, domain.NewTokenName(r.FormValue("name")))
 	if err != nil {
 		web.renderDashboard(w, r, user, "")
 		return

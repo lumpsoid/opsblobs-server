@@ -85,9 +85,11 @@ type SessionStore interface {
 	DeleteSession(ctx context.Context, raw string) error
 }
 
-// TokenAdmin mints, lists, and revokes a user's API tokens.
+// TokenAdmin mints, lists, and revokes a user's API tokens. The name arrives as
+// a resolved TokenName value (empty already defaulted), so the implementation
+// only persists it.
 type TokenAdmin interface {
-	CreateAPIToken(ctx context.Context, userID int64, name string) (plaintext string, err error)
+	CreateAPIToken(ctx context.Context, userID int64, name TokenName) (plaintext string, err error)
 	ListAPITokens(ctx context.Context, userID int64) ([]APIToken, error)
 	DeleteAPIToken(ctx context.Context, userID, tokenID int64) error
 }

@@ -36,6 +36,7 @@ type (
 	PullWindow  = domain.PullWindow
 	BlobHash    = domain.BlobHash
 	Session     = domain.Session
+	TokenName   = domain.TokenName
 )
 
 var (

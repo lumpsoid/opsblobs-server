@@ -1,9 +1,10 @@
 # Business-Logic-Placement Audit & Refactor Spec
 
-> **Status:** proposed, not yet applied. Work these findings one at a time,
-> top to bottom. Each finding is self-contained: it states the violated rule,
-> shows the current code, explains *why* it violates the contract, and gives
-> the target shape plus acceptance criteria.
+> **Status:** ALL FINDINGS APPLIED (F1–F8 done). Each finding below is kept for
+> the record with its original analysis plus an "Outcome (applied)" note. Each is
+> self-contained: it states the violated rule, shows the current code, explains
+> *why* it violates the contract, and gives the target shape plus acceptance
+> criteria.
 >
 > **Source of truth:** the "Business Logic Placement" architectural contract
 > (layered domain → application/use-cases → infrastructure → bridge/UI, with a
@@ -709,6 +710,8 @@ place. Document it as a known L4 debt if not done in the same pass.
 
 ## F8 — Minor placement / correctness nits
 
+**Status: DONE** (see "Outcome" at the end of this finding).
+
 **Severity:** low. **Violates:** §3, general hygiene.
 
 1. `internal/store/accounts.go:141-143` — `if name == "" { name = "token" }`:
@@ -733,6 +736,33 @@ place. Document it as a known L4 debt if not done in the same pass.
 - Error comparisons use `errors.Is` / typed errors.
 - The web layer maps known errors to fixed copy; it does not print
   `err.Error()`.
+
+### Outcome (applied)
+
+- **Nits 1 & 2 (token-format policy):** new file `internal/domain/token.go`
+  holds the credential format as named constants —
+  `APITokenDisplayPrefix = "vsk_"`, `APITokenRandomBytes = 24`,
+  `APITokenPrefixLen = 12`, `SessionTokenRandomBytes = 32`, and
+  `DefaultTokenName = "token"`. `store.CreateAPIToken` now references those
+  constants instead of the literals `24`/`"vsk_"`/`12`, and `CreateSession` uses
+  `SessionTokenRandomBytes` instead of `32`. A grep confirms no unnamed
+  size/format literal remains in the token path.
+- The default-name rule moved to a value object: `domain.TokenName` with
+  `NewTokenName` (trims, substitutes `DefaultTokenName` when empty — a default,
+  not an error, so it has no failure mode). The `TokenAdmin.CreateAPIToken` port
+  takes `TokenName`; `web.handleCreateToken` constructs it at the boundary; the
+  store dropped its `strings.TrimSpace` + `if name == ""` block and just persists
+  `name.String()`. `store.go` gained a `TokenName` alias.
+- **Nits 3 & 4 (already resolved in F2):** `web.handleRegister` uses
+  `errors.Is(err, domain.ErrUserExists)` and maps known errors to fixed copy; it
+  no longer echoes `err.Error()`. A grep of `web.go` finds no `== Err…`
+  comparison and no `err.Error()` echo — the remaining `err == nil` checks are
+  idiomatic.
+- New `internal/domain/token_test.go` unit-tests `NewTokenName` (plain, trimmed,
+  empty→default, whitespace→default) with plain values. The web token-flow test
+  (`TestRegisterCreateTokenFlow`, which asserts the `vsk_` prefix) passes
+  unchanged.
+- `go build ./...`, `go vet ./...`, and `go test ./...` all pass.
 
 ---
 
