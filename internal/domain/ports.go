@@ -36,11 +36,13 @@ type OpLogAppender interface {
 	AppendOps(ctx context.Context, vaultID string, ops []AppendInput) (assigned []Assigned, head int64, err error)
 }
 
-// BlobStore stores and retrieves content-addressed blob bytes.
+// BlobStore stores and retrieves content-addressed blob bytes. The hash is an
+// already-parsed BlobHash (validity guaranteed by ParseBlobHash at the seam),
+// so the implementation never re-checks the key syntax.
 type BlobStore interface {
-	WriteBlob(ctx context.Context, vaultID, hash string, data []byte) (created bool, err error)
-	ReadBlob(ctx context.Context, vaultID, hash string) ([]byte, error)
-	CheckBlobs(ctx context.Context, vaultID string, hashes []string) (missing []string, err error)
+	WriteBlob(ctx context.Context, vaultID string, hash BlobHash, data []byte) (created bool, err error)
+	ReadBlob(ctx context.Context, vaultID string, hash BlobHash) ([]byte, error)
+	CheckBlobs(ctx context.Context, vaultID string, hashes []BlobHash) (missing []BlobHash, err error)
 }
 
 // ── Account UI ports (internal/web) ─────────────────────────────────────────────

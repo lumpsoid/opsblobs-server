@@ -8,41 +8,35 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
+
+	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 )
 
 // ErrBlobNotFound (blob absent → HTTP 404) and ErrInvalidHash (non-hex key) are
-// defined in the domain package and re-exported by store.go. The server can't
-// verify the *content* hashes to the key (bytes are encrypted, D5), but it must
-// still reject non-hex keys to keep filesystem paths safe.
-
-// Blinded blob keys are HMAC-SHA256 hex (64 chars); accept 8..128 hex chars to
-// stay tolerant of future hash sizes while blocking path-traversal.
-var hashRe = regexp.MustCompile(`^[0-9a-f]{8,128}$`)
-
-// ValidHash reports whether h is a syntactically acceptable blob key.
-func ValidHash(h string) bool { return hashRe.MatchString(h) }
+// defined in the domain package and re-exported by store.go. Blob keys arrive as
+// already-parsed domain.BlobHash values (validated once by ParseBlobHash at the
+// HTTP seam), so these methods never re-check the key syntax — they trust the
+// type (parse, don't validate).
 
 // blobPath fans a blob out under a per-vault, hash-sharded directory. The vault
 // segment is the hex SHA-256 of the (opaque, client-controlled) vaultId so the
 // path can never escape the blob root.
-func (s *Store) blobPath(vaultID, hash string) string {
+func (s *Store) blobPath(vaultID string, hash domain.BlobHash) string {
 	sum := sha256.Sum256([]byte(vaultID))
 	vdir := hex.EncodeToString(sum[:])
-	return filepath.Join(s.blobDir, vdir, hash[0:2], hash[2:4], hash)
+	h := hash.String()
+	return filepath.Join(s.blobDir, vdir, h[0:2], h[2:4], h)
 }
 
 // WriteBlob stores blob bytes idempotently by hash (spec §5.2). Returns created
 // = true on first write, false if it already existed.
-func (s *Store) WriteBlob(ctx context.Context, vaultID, hash string, data []byte) (created bool, err error) {
-	if !ValidHash(hash) {
-		return false, ErrInvalidHash
-	}
+func (s *Store) WriteBlob(ctx context.Context, vaultID string, hash domain.BlobHash, data []byte) (created bool, err error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	key := hash.String()
 	var one int
-	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM blobs WHERE vault_id = ? AND hash = ?`, vaultID, hash).Scan(&one)
+	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM blobs WHERE vault_id = ? AND hash = ?`, vaultID, key).Scan(&one)
 	if err == nil {
 		return false, nil // already present
 	}
@@ -75,17 +69,14 @@ func (s *Store) WriteBlob(ctx context.Context, vaultID, hash string, data []byte
 	}
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO blobs(vault_id, hash, size, created_at) VALUES(?,?,?,?)`,
-		vaultID, hash, len(data), nowMS()); err != nil {
+		vaultID, key, len(data), nowMS()); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
 // ReadBlob returns a blob's bytes, or ErrBlobNotFound.
-func (s *Store) ReadBlob(ctx context.Context, vaultID, hash string) ([]byte, error) {
-	if !ValidHash(hash) {
-		return nil, ErrInvalidHash
-	}
+func (s *Store) ReadBlob(ctx context.Context, vaultID string, hash domain.BlobHash) ([]byte, error) {
 	data, err := os.ReadFile(s.blobPath(vaultID, hash))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrBlobNotFound
@@ -94,15 +85,11 @@ func (s *Store) ReadBlob(ctx context.Context, vaultID, hash string) ([]byte, err
 }
 
 // CheckBlobs returns the subset of hashes the vault does not yet have (spec §5.1).
-func (s *Store) CheckBlobs(ctx context.Context, vaultID string, hashes []string) ([]string, error) {
-	missing := make([]string, 0)
+func (s *Store) CheckBlobs(ctx context.Context, vaultID string, hashes []domain.BlobHash) ([]domain.BlobHash, error) {
+	missing := make([]domain.BlobHash, 0)
 	for _, h := range hashes {
-		if !ValidHash(h) {
-			missing = append(missing, h)
-			continue
-		}
 		var one int
-		err := s.db.QueryRowContext(ctx, `SELECT 1 FROM blobs WHERE vault_id = ? AND hash = ?`, vaultID, h).Scan(&one)
+		err := s.db.QueryRowContext(ctx, `SELECT 1 FROM blobs WHERE vault_id = ? AND hash = ?`, vaultID, h.String()).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) {
 			missing = append(missing, h)
 			continue

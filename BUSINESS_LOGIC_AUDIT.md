@@ -430,6 +430,8 @@ The handler parses query strings (plumbing) then calls `ResolvePullWindow`
 
 ## F5 — `ValidHash` is a boolean re-validated at every boundary, not a parsed type
 
+**Status: DONE** (see "Outcome" at the end of this finding).
+
 **Severity:** medium. **Violates:** §3 ("parse, don't validate; never
 re-validate downstream").
 
@@ -490,6 +492,36 @@ func (h BlobHash) String() string { return h.v }
 - The hash regex appears exactly once, inside `ParseBlobHash`.
 - No `ValidHash` / `if !ValidHash` re-check remains downstream of the boundary.
 - Store blob methods accept `BlobHash`, not `string`.
+
+### Outcome (applied)
+
+- New file `internal/domain/blob.go`: the `BlobHash` value object with an
+  **unexported** `v string` field, `ParseBlobHash` smart constructor, and
+  `String()` accessor. The `^[0-9a-f]{8,128}$` regex moved here from `store` and
+  is now the constructor's single home — it appears exactly once in the codebase
+  (confirmed by grep). Invalid keys are rejected with `ErrInvalidHash`.
+- `store/blobs.go`: `ValidHash` and the package-level `hashRe` are **deleted**.
+  `WriteBlob`/`ReadBlob`/`CheckBlobs` and `blobPath` now take/handle
+  `domain.BlobHash` and dropped every `if !ValidHash` guard — they trust the
+  type (parse, don't validate). `CheckBlobs` returns `[]domain.BlobHash`.
+- `BlobStore` port tightened: `WriteBlob(…, hash BlobHash, …)`,
+  `ReadBlob(…, hash BlobHash)`, `CheckBlobs(…, hashes []BlobHash) ([]BlobHash, …)`.
+  `store.go` gained a `BlobHash` alias; the compile-time port assertion still
+  proves `*Store` satisfies `BlobStore`.
+- `httpapi/api.go`: `handlePutBlob` and `handleGetBlob` call
+  `domain.ParseBlobHash(r.PathValue("hash"))` once (→ `400 invalid blob hash` on
+  error). `handleCheckBlobs` parses each requested key at the seam: unparseable
+  keys map straight to `missing` (preserving the old
+  "invalid-hash-is-missing" behaviour — now an explicit boundary decision, not a
+  store side effect), and only well-formed keys reach `CheckBlobs`. The **`store`
+  import is dropped** from `httpapi` — the shell now depends on `domain` only,
+  resolving the F1 residual.
+- New `internal/domain/blob_test.go`: table-driven unit test over valid (8/64/128
+  hex) and invalid (empty, too short/long, uppercase, non-hex, path-traversal)
+  keys — plain strings, no DB. Existing httpapi blob-lifecycle tests
+  (`TestBlobLifecycleAndDedup`, `TestMissingBlobIs422`, size-limit) pass
+  unchanged.
+- `go build ./...`, `go vet ./...`, and `go test ./...` all pass.
 
 ---
 

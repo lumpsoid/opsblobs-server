@@ -14,7 +14,6 @@ import (
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
 	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
-	"github.com/lumpsoid/obsidian-sync-server/internal/store"
 )
 
 // API holds the dependencies for the sync endpoints. Each is a narrow,
@@ -220,10 +219,26 @@ func (a *API) handleCheckBlobs(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	missing, err := a.Blobs.CheckBlobs(r.Context(), av.vaultID, req.Hashes)
+	// Parse each key at the seam. A syntactically-invalid key can't name a blob
+	// the vault has, so it reports as "missing" (preserving the pre-parse
+	// behaviour); only well-formed keys reach the store.
+	parsed := make([]domain.BlobHash, 0, len(req.Hashes))
+	missing := make([]string, 0)
+	for _, raw := range req.Hashes {
+		h, err := domain.ParseBlobHash(raw)
+		if err != nil {
+			missing = append(missing, raw)
+			continue
+		}
+		parsed = append(parsed, h)
+	}
+	absent, err := a.Blobs.CheckBlobs(r.Context(), av.vaultID, parsed)
 	if err != nil {
 		a.internalError(w, "check blobs", err)
 		return
+	}
+	for _, h := range absent {
+		missing = append(missing, h.String())
 	}
 	writeJSON(w, http.StatusOK, checkResJSON{Missing: missing})
 }
@@ -233,8 +248,8 @@ func (a *API) handlePutBlob(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	hash := r.PathValue("hash")
-	if !store.ValidHash(hash) {
+	hash, err := domain.ParseBlobHash(r.PathValue("hash"))
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid blob hash")
 		return
 	}
@@ -266,8 +281,8 @@ func (a *API) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	hash := r.PathValue("hash")
-	if !store.ValidHash(hash) {
+	hash, err := domain.ParseBlobHash(r.PathValue("hash"))
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid blob hash")
 		return
 	}

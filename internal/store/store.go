@@ -34,6 +34,7 @@ type (
 	AppendInput = domain.AppendInput
 	Assigned    = domain.Assigned
 	PullWindow  = domain.PullWindow
+	BlobHash    = domain.BlobHash
 )
 
 var (
