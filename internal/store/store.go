@@ -94,7 +94,8 @@ func Open(dbPath, blobDir string) (*Store, error) {
 // method signature ever drifts from its port.
 var (
 	_ domain.TokenAuthenticator    = (*Store)(nil)
-	_ domain.VaultAccess           = (*Store)(nil)
+	_ domain.VaultOwnerReader      = (*Store)(nil)
+	_ domain.VaultClaimer          = (*Store)(nil)
 	_ domain.OpLogReader           = (*Store)(nil)
 	_ domain.OpLogAppender         = (*Store)(nil)
 	_ domain.BlobStore             = (*Store)(nil)

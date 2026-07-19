@@ -16,6 +16,7 @@ import (
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
 	"github.com/lumpsoid/obsidian-sync-server/internal/httpapi"
 	"github.com/lumpsoid/obsidian-sync-server/internal/store"
+	"github.com/lumpsoid/obsidian-sync-server/internal/usecase"
 	"github.com/lumpsoid/obsidian-sync-server/internal/web"
 )
 
@@ -43,7 +44,9 @@ func main() {
 		os.Exit(1)
 	}
 	api := &httpapi.API{
-		Auth: st, Vaults: st, OpsR: st, OpsW: st, Blobs: st,
+		Auth:   st,
+		Vaults: usecase.VaultAccess{Owners: st, Claimer: st},
+		OpsR:   st, OpsW: st, Blobs: st,
 		Cfg: cfg, Log: log,
 	}
 

@@ -10,41 +10,33 @@ import (
 
 // ── Vault ownership ───────────────────────────────────────────────────────────
 
-// EnsureVaultAccess claims the vault for userID on first use, or verifies the
-// existing owner. A vaultId is an opaque client-generated identifier; the first
-// authenticated account to touch it becomes its owner, and only that account's
-// tokens may access it thereafter (spec §9.2, resolved: account-scoped claim).
-func (s *Store) EnsureVaultAccess(ctx context.Context, vaultID string, userID int64) error {
+// VaultOwner returns the account id that owns vaultID, or nil if the vault has
+// never been claimed. It only reads — the claim-or-verify verdict lives in the
+// domain (domain.DecideVaultAccess), orchestrated by the vault-access use case.
+func (s *Store) VaultOwner(ctx context.Context, vaultID string) (*int64, error) {
 	var owner int64
 	err := s.db.QueryRowContext(ctx, `SELECT owner_id FROM vaults WHERE vault_id = ?`, vaultID).Scan(&owner)
-	switch {
-	case err == nil:
-		if owner != userID {
-			return ErrVaultForbidden
-		}
-		return nil
-	case errors.Is(err, sql.ErrNoRows):
-		s.writeMu.Lock()
-		defer s.writeMu.Unlock()
-		// Re-check under the write lock, then claim.
-		_, err := s.db.ExecContext(ctx,
-			`INSERT INTO vaults(vault_id, owner_id, head_seq, created_at)
-			 VALUES(?,?,0,?)
-			 ON CONFLICT(vault_id) DO NOTHING`, vaultID, userID, nowMS())
-		if err != nil {
-			return err
-		}
-		// Confirm we (and not a racing account) own it.
-		if err := s.db.QueryRowContext(ctx, `SELECT owner_id FROM vaults WHERE vault_id = ?`, vaultID).Scan(&owner); err != nil {
-			return err
-		}
-		if owner != userID {
-			return ErrVaultForbidden
-		}
-		return nil
-	default:
-		return err
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	return &owner, nil
+}
+
+// ClaimVault records userID as the owner of vaultID on first claim. It is a
+// no-op if the vault is already owned (ON CONFLICT DO NOTHING), so a racing
+// first-touch can never overwrite the winner. A vaultId is an opaque
+// client-generated identifier (spec §9.2, account-scoped claim).
+func (s *Store) ClaimVault(ctx context.Context, vaultID string, userID int64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO vaults(vault_id, owner_id, head_seq, created_at)
+		 VALUES(?,?,0,?)
+		 ON CONFLICT(vault_id) DO NOTHING`, vaultID, userID, nowMS())
+	return err
 }
 
 // ListVaults returns the vaults owned by a user with basic usage stats.

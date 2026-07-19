@@ -18,9 +18,25 @@ type TokenAuthenticator interface {
 }
 
 // VaultAccess claims a vault for a user on first use, or verifies the existing
-// owner (returns ErrVaultForbidden on mismatch).
+// owner (returns ErrVaultForbidden on mismatch). It is the capability the sync
+// shell depends on; the orchestration (fetch owner → DecideVaultAccess → claim
+// → confirm) lives in a use case, not in the store.
 type VaultAccess interface {
 	EnsureVaultAccess(ctx context.Context, vaultID string, userID int64) error
+}
+
+// VaultOwnerReader loads a vault's current owner id, or nil if the vault has
+// never been claimed. It only fetches — the claim-or-verify verdict lives in
+// DecideVaultAccess.
+type VaultOwnerReader interface {
+	VaultOwner(ctx context.Context, vaultID string) (*int64, error)
+}
+
+// VaultClaimer records userID as a vault's owner on first claim. It is a no-op
+// if the vault is already owned (ON CONFLICT DO NOTHING), so a racing
+// first-touch can never overwrite the winner.
+type VaultClaimer interface {
+	ClaimVault(ctx context.Context, vaultID string, userID int64) error
 }
 
 // OpLogReader pulls server-sequenced ops from a vault's log. The window is

@@ -14,6 +14,7 @@ import (
 	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 	"github.com/lumpsoid/obsidian-sync-server/internal/httpapi"
 	"github.com/lumpsoid/obsidian-sync-server/internal/store"
+	"github.com/lumpsoid/obsidian-sync-server/internal/usecase"
 )
 
 // mkUser registers an account through the store, constructing the domain value
@@ -65,7 +66,9 @@ func newHarness(t *testing.T) *harness {
 	}
 
 	api := &httpapi.API{
-		Auth: st, Vaults: st, OpsR: st, OpsW: st, Blobs: st, Cfg: cfg,
+		Auth:   st,
+		Vaults: usecase.VaultAccess{Owners: st, Claimer: st},
+		OpsR:   st, OpsW: st, Blobs: st, Cfg: cfg,
 	}
 	mux := http.NewServeMux()
 	api.Register(mux)

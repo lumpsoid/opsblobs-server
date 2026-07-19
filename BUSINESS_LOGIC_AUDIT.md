@@ -603,6 +603,8 @@ func (s Session) IsExpired(now time.Time) bool { return now.After(s.ExpiresAt) }
 
 ## F7 — Vault-ownership decision embedded in infrastructure
 
+**Status: DONE** (see "Outcome" at the end of this finding).
+
 **Severity:** low/medium. **Violates:** §2 ladder L4 (use case orchestrates;
 store only fetches).
 
@@ -644,6 +646,39 @@ place. Document it as a known L4 debt if not done in the same pass.
 - The `owner != userID` verdict is expressed by a pure, unit-tested function.
 - The store method no longer both decides ownership and mutates; orchestration
   moves to a use case that calls narrow ports.
+
+### Outcome (applied)
+
+- New file `internal/domain/vault.go`: `DecideVaultAccess(existingOwner *int64,
+  requester int64) (claim bool, err error)` — a pure L3 verdict. `nil` owner →
+  claim; owner == requester → granted; owner != requester → `ErrVaultForbidden`.
+  It decides, it never fetches.
+- New package `internal/usecase` with `usecase.VaultAccess` (fields
+  `Owners domain.VaultOwnerReader`, `Claimer domain.VaultClaimer`). Its
+  `EnsureVaultAccess` orchestrates L4: fetch owner → `DecideVaultAccess` →
+  (maybe) `ClaimVault` → re-read → `DecideVaultAccess` again to confirm we won
+  any race. The use-case body holds **zero** business decisions — every verdict
+  is a call down into the domain. It satisfies `domain.VaultAccess`, so the
+  httpapi shell is unchanged.
+- `internal/store/oplog.go`: the fat `EnsureVaultAccess` (fetch + decide +
+  claim, three concerns fused with SQL) is **replaced** by two narrow methods —
+  `VaultOwner` (read-only, returns `*int64`, nil if unclaimed) and `ClaimVault`
+  (the `INSERT … ON CONFLICT DO NOTHING`). Neither decides ownership. Race
+  semantics are preserved: the claim is still conflict-safe and the use case's
+  confirm re-read still rejects a lost race.
+- Ports: added `VaultOwnerReader` and `VaultClaimer`; kept `VaultAccess` as the
+  shell-facing capability (now implemented by the use case, not the store).
+  `store.go`'s compile-time assertions swapped `VaultAccess` for the two new
+  ports.
+- `cmd/server/main.go` and the httpapi test harness wire
+  `usecase.VaultAccess{Owners: st, Claimer: st}` into `API.Vaults`.
+- New `internal/domain/vault_test.go` unit-tests the pure verdict (all three
+  branches) with plain values. New `internal/usecase/vault_test.go` tests the
+  orchestration — first-touch claim, owner re-access, foreign-account forbidden,
+  and a **lost-race-caught-by-confirm** case — using a < 30-line in-memory fake
+  of both ports, **no SQLite** (the §4.5 payoff F1 promised). The existing
+  end-to-end `TestVaultOwnershipIsolation` passes unchanged.
+- `go build ./...`, `go vet ./...`, and `go test ./...` all pass.
 
 ---
 
