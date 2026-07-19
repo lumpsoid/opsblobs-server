@@ -11,9 +11,29 @@ import (
 	"testing"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
+	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 	"github.com/lumpsoid/obsidian-sync-server/internal/httpapi"
 	"github.com/lumpsoid/obsidian-sync-server/internal/store"
 )
+
+// mkUser registers an account through the store, constructing the domain value
+// objects the CreateUser port now requires.
+func mkUser(t *testing.T, st *store.Store, name, password string) *store.User {
+	t.Helper()
+	un, err := domain.NewUsername(name)
+	if err != nil {
+		t.Fatalf("username %q: %v", name, err)
+	}
+	pw, err := domain.NewPassword(password)
+	if err != nil {
+		t.Fatalf("password: %v", err)
+	}
+	u, err := st.CreateUser(context.Background(), un, pw)
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	return u
+}
 
 // harness spins up a real store (temp dir) behind the HTTP API, with one
 // registered user + token.
@@ -38,10 +58,7 @@ func newHarness(t *testing.T) *harness {
 		MaxBlobSize: 1024, MaxOpsPerPost: 3,
 		DefaultPullLimit: 2, MaxPullLimit: 10,
 	}
-	u, err := st.CreateUser(context.Background(), "alice", "password123")
-	if err != nil {
-		t.Fatalf("create user: %v", err)
-	}
+	u := mkUser(t, st, "alice", "password123")
 	token, err := st.CreateAPIToken(context.Background(), u.ID, "test")
 	if err != nil {
 		t.Fatalf("create token: %v", err)
@@ -132,7 +149,7 @@ func TestVaultOwnershipIsolation(t *testing.T) {
 	resp.Body.Close()
 
 	// bob (different account/token) must not access alice's vault.
-	bob, _ := h.store.CreateUser(context.Background(), "bob", "password123")
+	bob := mkUser(t, h.store, "bob", "password123")
 	bobToken, _ := h.store.CreateAPIToken(context.Background(), bob.ID, "t")
 	resp = h.do("GET", opsPath()+"?since=0", nil, bobToken)
 	if resp.StatusCode != http.StatusForbidden {

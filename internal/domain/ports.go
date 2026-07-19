@@ -43,9 +43,11 @@ type BlobStore interface {
 
 // ── Account UI ports (internal/web) ─────────────────────────────────────────────
 
-// AccountRegistrar creates new user accounts.
+// AccountRegistrar creates new user accounts. The username and password are
+// already-valid value objects (validity is guaranteed by their constructors),
+// so the implementation only hashes and persists — it never re-validates.
 type AccountRegistrar interface {
-	CreateUser(ctx context.Context, username, password string) (*User, error)
+	CreateUser(ctx context.Context, username Username, password Password) (*User, error)
 }
 
 // PasswordAuthenticator verifies a username/password pair.

@@ -16,21 +16,20 @@ import (
 
 // ── Accounts ────────────────────────────────────────────────────────────────
 
-// CreateUser registers a new account with a bcrypt-hashed password.
-func (s *Store) CreateUser(ctx context.Context, username, password string) (*User, error) {
-	username = strings.TrimSpace(username)
-	if username == "" || len(password) < 8 {
-		return nil, errors.New("username required and password must be >= 8 chars")
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+// CreateUser registers a new account with a bcrypt-hashed password. The
+// username and password arrive already validated as domain value objects, so
+// this method only hashes and persists — it makes no policy decisions.
+func (s *Store) CreateUser(ctx context.Context, username Username, password Password) (*User, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password.Value()), bcrypt.DefaultCost)
 	if err != nil {
 		return nil, err
 	}
+	name := username.String()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO users(username, password_hash, created_at) VALUES(?,?,?)`,
-		username, string(hash), nowMS())
+		name, string(hash), nowMS())
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return nil, ErrUserExists
@@ -38,7 +37,7 @@ func (s *Store) CreateUser(ctx context.Context, username, password string) (*Use
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	return &User{ID: id, Username: username}, nil
+	return &User{ID: id, Username: name}, nil
 }
 
 // Authenticate verifies a username/password pair.

@@ -12,6 +12,12 @@ var (
 	ErrNoUser = errors.New("no such user")
 	// ErrBadPassword is returned when a password does not match.
 	ErrBadPassword = errors.New("incorrect password")
+	// ErrUsernameRequired is returned when a new username is empty (after
+	// trimming surrounding whitespace).
+	ErrUsernameRequired = errors.New("username is required")
+	// ErrPasswordTooShort is returned when a new password is shorter than
+	// MinPasswordLen.
+	ErrPasswordTooShort = errors.New("password is too short")
 	// ErrInvalidToken is returned for an unknown or malformed Bearer token.
 	ErrInvalidToken = errors.New("invalid or unknown token")
 

@@ -26,6 +26,8 @@ var schemaSQL string
 // compiling unchanged; callers should prefer the domain.* names directly.
 type (
 	User        = domain.User
+	Username    = domain.Username
+	Password    = domain.Password
 	APIToken    = domain.APIToken
 	VaultInfo   = domain.VaultInfo
 	StoredOp    = domain.StoredOp

@@ -193,6 +193,8 @@ primitive signatures (`string` hashes, raw `since`/`limit` ints, plain
 
 ## F2 — Password & username policy inside a persistence method
 
+**Status: DONE** (see "Outcome" at the end of this finding).
+
 **Severity:** high. **Violates:** §2 ladder L1 (rule about one value),
 "deciding never fetches", §3 (name every rule), §4.5 (testability).
 
@@ -258,6 +260,34 @@ func (p Password) Value() string { return p.v }
 - `CreateUser`'s body contains no validation `if`; it cannot be called with an
   invalid username/password because the types guarantee validity.
 - Errors are typed domain errors, not `errors.New` strings.
+
+### Outcome (applied)
+
+- New file `internal/domain/account.go`: `Username` and `Password` value
+  objects with smart constructors (`NewUsername`, `NewPassword`) and the named
+  `MinPasswordLen = 8` constant — the `>= 8` rule now has exactly one home.
+  `Username` trims and rejects empty; `Password` enforces the minimum length.
+  Both are valid-by-construction (`parse, don't validate`); the store never
+  re-checks.
+- `internal/domain/errors.go`: added typed `ErrUsernameRequired` and
+  `ErrPasswordTooShort`. The old stringly-typed `errors.New(...)` in the store
+  is gone.
+- `AccountRegistrar.CreateUser` port now takes `(Username, Password)` instead of
+  `(string, string)`; `store.CreateUser` dropped its validation `if` and only
+  hashes + inserts. `store.go` gained `Username`/`Password` aliases so the
+  store's signature style stays consistent.
+- `web.handleRegister` runs the constructors at the boundary and maps
+  `ErrUsernameRequired` / `ErrPasswordTooShort` to fixed user-facing copy; it no
+  longer echoes `err.Error()` into the UI flash (also resolves the F8 nit #4 on
+  this path).
+- New `internal/domain/account_test.go` unit-tests both constructors (incl. the
+  `MinPasswordLen` boundary) with plain values — no DB, no mocks. The httpapi
+  test helper `mkUser` constructs the value objects.
+- `go build ./...`, `go vet ./...`, and `go test ./...` all pass.
+
+**Note:** `Authenticate` (login) intentionally keeps raw `string` params — a
+password stored under an older policy must still be able to log in, so the login
+path must not re-run the new-account length rule.
 
 ---
 

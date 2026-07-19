@@ -195,13 +195,22 @@ func (web *Web) handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	user, err := web.accounts.CreateUser(r.Context(), r.FormValue("username"), r.FormValue("password"))
+	username, err := domain.NewUsername(r.FormValue("username"))
+	if err != nil {
+		web.render(w, "register", view{Title: "Register", Flash: "Username is required.", FlashKind: "err"})
+		return
+	}
+	password, err := domain.NewPassword(r.FormValue("password"))
+	if err != nil {
+		msg := fmt.Sprintf("Password must be at least %d characters.", domain.MinPasswordLen)
+		web.render(w, "register", view{Title: "Register", Flash: msg, FlashKind: "err"})
+		return
+	}
+	user, err := web.accounts.CreateUser(r.Context(), username, password)
 	if err != nil {
 		msg := "Could not create account."
 		if errors.Is(err, domain.ErrUserExists) {
 			msg = "That username is taken."
-		} else {
-			msg = err.Error()
 		}
 		web.render(w, "register", view{Title: "Register", Flash: msg, FlashKind: "err"})
 		return
