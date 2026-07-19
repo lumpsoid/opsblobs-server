@@ -1,0 +1,99 @@
+// Package app assembles the full Vault Sync HTTP handler — the sync API, the
+// account web UI, and /healthz — behind the request log middleware. It is the
+// single source of truth for how the server is wired, shared by cmd/server and
+// by integration tests so the two can never drift.
+package app
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/lumpsoid/obsidian-sync-server/internal/config"
+	"github.com/lumpsoid/obsidian-sync-server/internal/httpapi"
+	"github.com/lumpsoid/obsidian-sync-server/internal/store"
+	"github.com/lumpsoid/obsidian-sync-server/internal/usecase"
+	"github.com/lumpsoid/obsidian-sync-server/internal/web"
+)
+
+// New opens the store and returns the fully-wired server handler exactly as the
+// running server uses it. The returned io.Closer owns the store; the caller must
+// Close it when the handler is no longer needed. On error the store is already
+// closed and the returned handler/closer are nil.
+func New(cfg *config.Config, log *slog.Logger) (http.Handler, io.Closer, error) {
+	st, err := store.Open(cfg.DBPath, cfg.BlobDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open store: %w", err)
+	}
+	handler, err := Handler(st, cfg, log)
+	if err != nil {
+		_ = st.Close()
+		return nil, nil, err
+	}
+	return handler, st, nil
+}
+
+// Handler wires the API and web UI onto a fresh mux over an already-open store.
+// It is separated from New so tests that want to inspect or reuse the store can
+// open it themselves and still get the identical routing.
+func Handler(st *store.Store, cfg *config.Config, log *slog.Logger) (http.Handler, error) {
+	webUI, err := web.New(web.Deps{
+		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st,
+	}, cfg, log)
+	if err != nil {
+		return nil, fmt.Errorf("init web ui: %w", err)
+	}
+	api := &httpapi.API{
+		Auth:   st,
+		Vaults: usecase.VaultAccess{Owners: st, Claimer: st},
+		OpsR:   st, OpsW: st, Blobs: st,
+		Cfg: cfg, Log: log,
+	}
+
+	mux := http.NewServeMux()
+	api.Register(mux)
+	webUI.Register(mux)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	return logRequests(log, mux), nil
+}
+
+// logRequests is a tiny access log; it deliberately records only method, path,
+// status and duration — never bodies (they are ciphertext) or tokens.
+func logRequests(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, status: 200}
+		next.ServeHTTP(sw, r)
+		if log != nil {
+			log.Info("req",
+				"method", r.Method, "path", r.URL.Path,
+				"status", sw.status, "dur_ms", time.Since(start).Milliseconds())
+		}
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}

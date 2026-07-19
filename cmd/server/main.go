@@ -1,69 +1,71 @@
 // Command server runs the Vault Sync HTTP server: the client↔server sync API
 // (docs/server-api-spec.md) plus an account/token web UI. It stores only
 // ciphertext and never decrypts or merges.
+//
+// Subcommands:
+//
+//	server            run the HTTP server (default)
+//	server seed ...   create a user + API token and print the token (for
+//	                  integration tests and initial bootstrap)
 package main
 
 import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"github.com/lumpsoid/obsidian-sync-server/internal/app"
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
-	"github.com/lumpsoid/obsidian-sync-server/internal/httpapi"
-	"github.com/lumpsoid/obsidian-sync-server/internal/store"
-	"github.com/lumpsoid/obsidian-sync-server/internal/usecase"
-	"github.com/lumpsoid/obsidian-sync-server/internal/web"
 )
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
+	// Subcommand dispatch. The default (no/unknown-as-flag args) runs the server.
+	if len(os.Args) > 1 && os.Args[1] == "seed" {
+		if err := runSeed(os.Args[2:]); err != nil {
+			log.Error("seed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if err := runServer(log); err != nil {
+		log.Error("server", "err", err)
+		os.Exit(1)
+	}
+}
+
+func runServer(log *slog.Logger) error {
 	cfg, err := config.Load()
 	if err != nil {
-		log.Error("config", "err", err)
-		os.Exit(1)
+		return err
 	}
 
-	st, err := store.Open(cfg.DBPath, cfg.BlobDir)
+	handler, closer, err := app.New(cfg, log)
 	if err != nil {
-		log.Error("open store", "err", err)
-		os.Exit(1)
+		return err
 	}
-	defer st.Close()
-
-	webUI, err := web.New(web.Deps{
-		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st,
-	}, cfg, log)
-	if err != nil {
-		log.Error("init web ui", "err", err)
-		os.Exit(1)
-	}
-	api := &httpapi.API{
-		Auth:   st,
-		Vaults: usecase.VaultAccess{Owners: st, Claimer: st},
-		OpsR:   st, OpsW: st, Blobs: st,
-		Cfg: cfg, Log: log,
-	}
-
-	mux := http.NewServeMux()
-	api.Register(mux)
-	webUI.Register(mux)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
+	defer closer.Close()
 
 	srv := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           logRequests(log, mux),
+		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
 		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       120 * time.Second,
+	}
+
+	// Bind explicitly so the actual address is known even when cfg.Addr uses
+	// port 0 (":0") — integration harnesses rely on the reported port.
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		return err
 	}
 
 	// Graceful shutdown.
@@ -77,44 +79,10 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Info("listening", "addr", cfg.Addr, "data", cfg.DataDir, "registration", cfg.AllowRegistration)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Error("server", "err", err)
-		os.Exit(1)
+	log.Info("listening", "addr", ln.Addr().String(), "data", cfg.DataDir, "registration", cfg.AllowRegistration)
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
 	}
 	log.Info("stopped")
-}
-
-// logRequests is a tiny access log; it deliberately records only method, path,
-// status and duration — never bodies (they are ciphertext) or tokens.
-func logRequests(log *slog.Logger, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		sw := &statusWriter{ResponseWriter: w, status: 200}
-		next.ServeHTTP(sw, r)
-		log.Info("req",
-			"method", r.Method, "path", r.URL.Path,
-			"status", sw.status, "dur_ms", time.Since(start).Milliseconds())
-	})
-}
-
-type statusWriter struct {
-	http.ResponseWriter
-	status      int
-	wroteHeader bool
-}
-
-func (w *statusWriter) WriteHeader(code int) {
-	if !w.wroteHeader {
-		w.status = code
-		w.wroteHeader = true
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *statusWriter) Write(b []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	return w.ResponseWriter.Write(b)
+	return nil
 }
