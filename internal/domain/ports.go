@@ -60,9 +60,12 @@ type PasswordAuthenticator interface {
 }
 
 // SessionStore issues, resolves, and revokes web-UI session cookies.
+// FindSession only fetches the row (nil if unknown); it does not judge expiry —
+// that decision (Session.IsExpired) and any resulting DeleteSession are the
+// caller's, so a read never fires a hidden delete.
 type SessionStore interface {
 	CreateSession(ctx context.Context, userID int64, ttl time.Duration) (string, error)
-	UserForSession(ctx context.Context, raw string) (*User, error)
+	FindSession(ctx context.Context, raw string) (*Session, error)
 	DeleteSession(ctx context.Context, raw string) error
 }
 

@@ -527,6 +527,8 @@ func (h BlobHash) String() string { return h.v }
 
 ## F6 — Session-expiry decision + effect buried in a store query
 
+**Status: DONE** (see "Outcome" at the end of this finding).
+
 **Severity:** medium. **Violates:** §2 ladder L2, "deciding never fetches".
 
 ### Current state
@@ -573,6 +575,29 @@ func (s Session) IsExpired(now time.Time) bool { return now.After(s.ExpiresAt) }
 - `IsExpired` is unit-tested with plain `time.Time` values, no DB.
 - The read path no longer both decides expiry and deletes as a hidden side
   effect; expiry-driven deletion is an explicit orchestrated step.
+
+### Outcome (applied)
+
+- New file `internal/domain/session.go`: the `Session` value (`User` +
+  `ExpiresAt time.Time`) with `IsExpired(now time.Time) bool`. `now` is injected
+  so the rule is deterministic. Boundary chosen as `now.After(ExpiresAt)` — i.e.
+  a session exactly at its expiry instant is still live (matches the old
+  `nowMS() > expires` strict comparison).
+- `internal/store/accounts.go`: `UserForSession` (fetch + decide + hidden
+  delete, three concerns fused) is **replaced** by `FindSession`, which only
+  loads the row and returns `*Session` (nil if unknown). It no longer reads the
+  clock or fires a delete — "deciding never fetches".
+- `SessionStore` port: `UserForSession(...) (*User, …)` → `FindSession(...)
+  (*Session, …)`. `store.go` gained a `Session` alias; the compile-time port
+  assertion still proves `*Store` satisfies `SessionStore`.
+- `internal/web/web.go`: `currentUser` now orchestrates the three steps
+  explicitly — fetch via `FindSession` (plumbing), ask `sess.IsExpired(time.Now())`
+  (decision), and on expiry call `DeleteSession` (effect) before returning nil.
+  The cleanup is a visible step in the shell, not a side effect of a read.
+- New `internal/domain/session_test.go`: table test over before/at/after expiry
+  with plain `time.Time` values — no DB, no mocks. Existing web tests pass
+  unchanged.
+- `go build ./...`, `go vet ./...`, and `go test ./...` all pass.
 
 ---
 

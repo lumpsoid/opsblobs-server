@@ -79,9 +79,10 @@ func (s *Store) CreateSession(ctx context.Context, userID int64, ttl time.Durati
 	return raw, nil
 }
 
-// UserForSession resolves a session cookie value to its user, or nil if the
-// session is unknown or expired.
-func (s *Store) UserForSession(ctx context.Context, raw string) (*User, error) {
+// FindSession loads the session for a cookie value, or nil if unknown. It does
+// not judge expiry — that decision (Session.IsExpired) and any resulting
+// cleanup belong to the caller, so this read never fires a hidden delete.
+func (s *Store) FindSession(ctx context.Context, raw string) (*Session, error) {
 	var u User
 	var expires int64
 	err := s.db.QueryRowContext(ctx,
@@ -94,11 +95,7 @@ func (s *Store) UserForSession(ctx context.Context, raw string) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	if nowMS() > expires {
-		_ = s.DeleteSession(ctx, raw)
-		return nil, nil
-	}
-	return &u, nil
+	return &Session{User: u, ExpiresAt: time.UnixMilli(expires)}, nil
 }
 
 // DeleteSession logs a cookie out.

@@ -116,11 +116,19 @@ func (web *Web) currentUser(r *http.Request) *domain.User {
 	if err != nil {
 		return nil
 	}
-	u, err := web.sessions.UserForSession(r.Context(), c.Value)
-	if err != nil {
+	// Orchestrate: fetch the session (plumbing), ask the domain whether it is
+	// still live (decision), and only then clean up an expired one (effect).
+	// Expiry-driven deletion is an explicit step, never a hidden side effect of
+	// the read.
+	sess, err := web.sessions.FindSession(r.Context(), c.Value)
+	if err != nil || sess == nil {
 		return nil
 	}
-	return u
+	if sess.IsExpired(time.Now()) {
+		_ = web.sessions.DeleteSession(r.Context(), c.Value)
+		return nil
+	}
+	return &sess.User
 }
 
 func (web *Web) setSession(w http.ResponseWriter, r *http.Request, userID int64) error {
