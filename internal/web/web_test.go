@@ -2,6 +2,7 @@ package web_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -29,7 +30,7 @@ func newWebServer(t *testing.T, allowReg bool) (*httptest.Server, *store.Store, 
 
 	cfg := &config.Config{SessionTTL: time.Hour, AllowRegistration: allowReg}
 	w, err := web.New(web.Deps{
-		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st,
+		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st, AdminVaults: st,
 	}, cfg, nil)
 	if err != nil {
 		t.Fatalf("web.New: %v", err)
@@ -128,6 +129,55 @@ func TestRegistrationDisabled(t *testing.T) {
 	html := body(t, postForm(t, c, srv.URL+"/login", url.Values{"username": {"eve"}, "password": {"supersecret"}}))
 	if !strings.Contains(html, "Invalid username or password") {
 		t.Fatalf("eve should not exist")
+	}
+}
+
+func TestAdminPanelGating(t *testing.T) {
+	srv, st, c := newWebServer(t, true)
+	ctx := context.Background()
+
+	// Register alice, who owns a vault with one op (gives it last-activity).
+	postForm(t, c, srv.URL+"/register", url.Values{"username": {"alice"}, "password": {"supersecret"}}).Body.Close()
+	if err := st.ClaimVault(ctx, "vault-abc", 1); err != nil {
+		t.Fatalf("claim vault: %v", err)
+	}
+	if _, _, err := st.AppendOps(ctx, "vault-abc", []store.AppendInput{
+		{ClientOpID: "op1", Ciphertext: "ZW5j", BlobRefs: []string{}},
+	}); err != nil {
+		t.Fatalf("append op: %v", err)
+	}
+
+	// Before promotion, /admin is hidden (404) even though alice is logged in.
+	resp := mustGet(t, c, srv.URL+"/admin")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("non-admin /admin: got %d, want 404", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Promote alice; the next request re-reads the session and sees is_admin.
+	if err := st.PromoteToAdmin(ctx, "alice"); err != nil {
+		t.Fatalf("promote: %v", err)
+	}
+	html := body(t, mustGet(t, c, srv.URL+"/admin"))
+	if !strings.Contains(html, "Managed vaults") {
+		t.Fatalf("admin panel missing heading:\n%s", html)
+	}
+	if !strings.Contains(html, "vault-abc") {
+		t.Fatalf("admin panel missing the vault row:\n%s", html)
+	}
+	if !strings.Contains(html, "alice") {
+		t.Fatalf("admin panel missing owner name")
+	}
+	// The admin nav link now appears in the layout for an admin.
+	if !strings.Contains(html, `href="/admin"`) {
+		t.Fatalf("admin nav link missing for admin user")
+	}
+}
+
+func TestPromoteUnknownUser(t *testing.T) {
+	_, st, _ := newWebServer(t, true)
+	if err := st.PromoteToAdmin(context.Background(), "nobody"); !errors.Is(err, store.ErrNoUser) {
+		t.Fatalf("promote unknown: got %v, want ErrNoUser", err)
 	}
 }
 

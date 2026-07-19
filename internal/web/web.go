@@ -25,11 +25,12 @@ const sessionCookie = "vsync_session"
 // store satisfies all of them; New lists exactly the capabilities this feature
 // uses.
 type Deps struct {
-	Accounts domain.AccountRegistrar
-	Auth     domain.PasswordAuthenticator
-	Sessions domain.SessionStore
-	Tokens   domain.TokenAdmin
-	Vaults   domain.VaultLister
+	Accounts    domain.AccountRegistrar
+	Auth        domain.PasswordAuthenticator
+	Sessions    domain.SessionStore
+	Tokens      domain.TokenAdmin
+	Vaults      domain.VaultLister
+	AdminVaults domain.AdminVaultLister
 }
 
 // Web holds the dependencies for the account UI.
@@ -37,11 +38,12 @@ type Web struct {
 	Cfg *config.Config
 	Log *slog.Logger
 
-	accounts domain.AccountRegistrar
-	auth     domain.PasswordAuthenticator
-	sessions domain.SessionStore
-	tokens   domain.TokenAdmin
-	vaults   domain.VaultLister
+	accounts    domain.AccountRegistrar
+	auth        domain.PasswordAuthenticator
+	sessions    domain.SessionStore
+	tokens      domain.TokenAdmin
+	vaults      domain.VaultLister
+	adminVaults domain.AdminVaultLister
 
 	tpl map[string]*template.Template
 }
@@ -52,7 +54,7 @@ func New(deps Deps, cfg *config.Config, log *slog.Logger) (*Web, error) {
 		"fmtTime":  func(t time.Time) string { return t.Format("2006-01-02 15:04") },
 		"fmtBytes": humanBytes,
 	}
-	pages := []string{"login", "register", "dashboard"}
+	pages := []string{"login", "register", "dashboard", "admin"}
 	tpl := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
 		t, err := template.New("layout").Funcs(funcs).ParseFS(templatesFS,
@@ -65,7 +67,7 @@ func New(deps Deps, cfg *config.Config, log *slog.Logger) (*Web, error) {
 	return &Web{
 		Cfg: cfg, Log: log, tpl: tpl,
 		accounts: deps.Accounts, auth: deps.Auth, sessions: deps.Sessions,
-		tokens: deps.Tokens, vaults: deps.Vaults,
+		tokens: deps.Tokens, vaults: deps.Vaults, adminVaults: deps.AdminVaults,
 	}, nil
 }
 
@@ -78,6 +80,7 @@ func (web *Web) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /register", web.handleRegister)
 	mux.HandleFunc("POST /logout", web.handleLogout)
 	mux.HandleFunc("GET /dashboard", web.handleDashboard)
+	mux.HandleFunc("GET /admin", web.handleAdmin)
 	mux.HandleFunc("POST /tokens", web.handleCreateToken)
 	mux.HandleFunc("POST /tokens/delete", web.handleDeleteToken)
 }
@@ -94,6 +97,8 @@ type view struct {
 	Tokens   []domain.APIToken
 	Vaults   []domain.VaultInfo
 	NewToken string
+	// admin fields
+	AdminVaults []domain.AdminVaultInfo
 }
 
 func (web *Web) render(w http.ResponseWriter, page string, v view) {
@@ -242,6 +247,25 @@ func (web *Web) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	web.renderDashboard(w, r, user, "")
+}
+
+func (web *Web) handleAdmin(w http.ResponseWriter, r *http.Request) {
+	user := web.currentUser(r)
+	if user == nil {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	// Admin is the only gate here. A non-admin gets the same 404 as an unknown
+	// path, so the panel's existence isn't advertised to ordinary accounts.
+	if !user.IsAdmin {
+		http.NotFound(w, r)
+		return
+	}
+	vaults, err := web.adminVaults.ListAllVaults(r.Context())
+	if err != nil && web.Log != nil {
+		web.Log.Error("admin list vaults", "err", err)
+	}
+	web.render(w, "admin", view{Title: "Admin", User: user, AdminVaults: vaults})
 }
 
 func (web *Web) renderDashboard(w http.ResponseWriter, r *http.Request, user *domain.User, newToken string) {

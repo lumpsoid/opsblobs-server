@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,18 +26,19 @@ var schemaSQL string
 // aliases re-export them so the store's own method signatures and bodies keep
 // compiling unchanged; callers should prefer the domain.* names directly.
 type (
-	User        = domain.User
-	Username    = domain.Username
-	Password    = domain.Password
-	APIToken    = domain.APIToken
-	VaultInfo   = domain.VaultInfo
-	StoredOp    = domain.StoredOp
-	AppendInput = domain.AppendInput
-	Assigned    = domain.Assigned
-	PullWindow  = domain.PullWindow
-	BlobHash    = domain.BlobHash
-	Session     = domain.Session
-	TokenName   = domain.TokenName
+	User           = domain.User
+	Username       = domain.Username
+	Password       = domain.Password
+	APIToken       = domain.APIToken
+	VaultInfo      = domain.VaultInfo
+	AdminVaultInfo = domain.AdminVaultInfo
+	StoredOp       = domain.StoredOp
+	AppendInput    = domain.AppendInput
+	Assigned       = domain.Assigned
+	PullWindow     = domain.PullWindow
+	BlobHash       = domain.BlobHash
+	Session        = domain.Session
+	TokenName      = domain.TokenName
 )
 
 var (
@@ -83,6 +85,10 @@ func Open(dbPath, blobDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := os.MkdirAll(blobDir, 0o755); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("create blob dir: %w", err)
@@ -105,7 +111,25 @@ var (
 	_ domain.SessionStore          = (*Store)(nil)
 	_ domain.TokenAdmin            = (*Store)(nil)
 	_ domain.VaultLister           = (*Store)(nil)
+	_ domain.AdminVaultLister      = (*Store)(nil)
 )
+
+// migrate applies additive column changes to databases created before the
+// column existed. schema.sql already declares them for fresh databases; SQLite
+// has no ADD COLUMN IF NOT EXISTS, so each ALTER tolerates the duplicate-column
+// error and is otherwise a no-op on an up-to-date schema.
+func migrate(db *sql.DB) error {
+	stmts := []string{
+		`ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.ExecContext(context.Background(), stmt); err != nil &&
+			!strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	return nil
+}
 
 // Close releases the database handle.
 func (s *Store) Close() error { return s.db.Close() }

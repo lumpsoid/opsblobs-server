@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ── Vault ownership ───────────────────────────────────────────────────────────
@@ -56,6 +57,39 @@ func (s *Store) ListVaults(ctx context.Context, userID int64) ([]VaultInfo, erro
 		var vi VaultInfo
 		if err := rows.Scan(&vi.VaultID, &vi.HeadSeq, &vi.OpCount, &vi.BlobCount, &vi.BlobBytes); err != nil {
 			return nil, err
+		}
+		out = append(out, vi)
+	}
+	return out, rows.Err()
+}
+
+// ListAllVaults returns every managed vault with usage stats and its owning
+// account, for the admin panel. LastActivity is MAX(ops.ts) — the newest op's
+// server receive time (last write), left nil when a vault has no ops yet.
+func (s *Store) ListAllVaults(ctx context.Context) ([]AdminVaultInfo, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT v.vault_id, v.owner_id, u.username, v.head_seq,
+		        (SELECT COUNT(*) FROM ops o WHERE o.vault_id = v.vault_id),
+		        (SELECT COUNT(*) FROM blobs b WHERE b.vault_id = v.vault_id),
+		        (SELECT COALESCE(SUM(size),0) FROM blobs b WHERE b.vault_id = v.vault_id),
+		        (SELECT MAX(ts) FROM ops o WHERE o.vault_id = v.vault_id)
+		   FROM vaults v JOIN users u ON u.id = v.owner_id
+		  ORDER BY v.created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AdminVaultInfo
+	for rows.Next() {
+		var vi AdminVaultInfo
+		var lastTS sql.NullInt64
+		if err := rows.Scan(&vi.VaultID, &vi.OwnerID, &vi.OwnerName, &vi.HeadSeq,
+			&vi.OpCount, &vi.BlobCount, &vi.BlobBytes, &lastTS); err != nil {
+			return nil, err
+		}
+		if lastTS.Valid {
+			ts := time.UnixMilli(lastTS.Int64)
+			vi.LastActivity = &ts
 		}
 		out = append(out, vi)
 	}

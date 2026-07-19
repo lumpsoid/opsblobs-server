@@ -36,7 +36,7 @@
 <header>
   <a href="/"><h1>🔐 Vault Sync</h1></a>
   <nav>
-    {{if .User}}<span class="muted">{{.User.Username}}</span>
+    {{if .User}}{{if .User.IsAdmin}}<a href="/admin" class="muted" style="margin-right:1rem">Admin</a>{{end}}<span class="muted">{{.User.Username}}</span>
       <form method="post" action="/logout" style="display:inline; border:0; padding:0; margin:0">
         <button style="background:transparent;color:inherit;border:0;padding:0 0 0 1rem;margin:0;cursor:pointer">Log out</button>
       </form>

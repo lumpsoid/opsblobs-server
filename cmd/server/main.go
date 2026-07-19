@@ -7,6 +7,7 @@
 //	server            run the HTTP server (default)
 //	server seed ...   create a user + API token and print the token (for
 //	                  integration tests and initial bootstrap)
+//	server promote .. grant admin to an existing user (for the /admin panel)
 package main
 
 import (
@@ -31,6 +32,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "seed" {
 		if err := runSeed(os.Args[2:]); err != nil {
 			log.Error("seed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "promote" {
+		if err := runPromote(os.Args[2:]); err != nil {
+			log.Error("promote", "err", err)
 			os.Exit(1)
 		}
 		return

@@ -6,7 +6,8 @@ CREATE TABLE IF NOT EXISTS users (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     username      TEXT    NOT NULL UNIQUE,
     password_hash TEXT    NOT NULL,
-    created_at    INTEGER NOT NULL
+    created_at    INTEGER NOT NULL,
+    is_admin      INTEGER NOT NULL DEFAULT 0   -- admin panel access (server promote)
 );
 
 -- Web-UI login sessions (cookie value is stored hashed).

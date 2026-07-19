@@ -1,0 +1,28 @@
+{{define "content"}}
+<h2>Admin · Managed vaults</h2>
+<p class="muted">Every vault on this server, across all accounts. A vault is claimed by the
+first account that touches it. Last activity is the newest write (op); read-only syncs
+are not recorded.</p>
+
+<p><strong>{{len .AdminVaults}}</strong> managed vault{{if ne (len .AdminVaults) 1}}s{{end}}.</p>
+
+{{if .AdminVaults}}
+<table>
+  <tr><th>Vault ID</th><th>Owner</th><th>Ops (head seq)</th><th>Blobs</th><th>Blob size</th><th>Last activity</th></tr>
+  {{range .AdminVaults}}
+  <tr>
+    <td><code>{{.VaultID}}</code></td>
+    <td>{{.OwnerName}}</td>
+    <td>{{.OpCount}} ({{.HeadSeq}})</td>
+    <td>{{.BlobCount}}</td>
+    <td class="muted">{{fmtBytes .BlobBytes}}</td>
+    <td class="muted">{{if .LastActivity}}{{fmtTime .LastActivity}}{{else}}never{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="muted">No vaults yet.</p>
+{{end}}
+
+<p style="margin-top:1.5rem"><a href="/dashboard">← Back to dashboard</a></p>
+{{end}}

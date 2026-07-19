@@ -98,3 +98,9 @@ type TokenAdmin interface {
 type VaultLister interface {
 	ListVaults(ctx context.Context, userID int64) ([]VaultInfo, error)
 }
+
+// AdminVaultLister lists every managed vault (across all owners) with usage
+// stats, for the admin panel. The web shell gates this behind an admin check.
+type AdminVaultLister interface {
+	ListAllVaults(ctx context.Context) ([]AdminVaultInfo, error)
+}

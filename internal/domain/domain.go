@@ -9,10 +9,12 @@ package domain
 
 import "time"
 
-// User identifies an authenticated account.
+// User identifies an authenticated account. IsAdmin gates the admin panel; it is
+// populated on the session path (FindSession) where that gate is enforced.
 type User struct {
 	ID       int64
 	Username string
+	IsAdmin  bool
 }
 
 // APIToken is the metadata for a device Bearer token (never the plaintext).
@@ -31,6 +33,20 @@ type VaultInfo struct {
 	OpCount   int64
 	BlobCount int64
 	BlobBytes int64
+}
+
+// AdminVaultInfo summarises a vault across all owners for the admin panel. It
+// adds the owning account and a last-activity timestamp (the server receive
+// time of the newest op, i.e. last write; nil if the vault has no ops yet).
+type AdminVaultInfo struct {
+	VaultID      string
+	OwnerID      int64
+	OwnerName    string
+	HeadSeq      int64
+	OpCount      int64
+	BlobCount    int64
+	BlobBytes    int64
+	LastActivity *time.Time
 }
 
 // StoredOp is one server-sequenced op as pulled from the log.

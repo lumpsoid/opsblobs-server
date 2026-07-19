@@ -61,6 +61,23 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (*U
 	return &User{ID: id, Username: username}, nil
 }
 
+// PromoteToAdmin flags an existing account as an admin (idempotent). Returns
+// ErrNoUser if no account has that username. Used by the `server promote`
+// bootstrap subcommand — the web UI never grants admin.
+func (s *Store) PromoteToAdmin(ctx context.Context, username string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET is_admin = 1 WHERE username = ?`, strings.TrimSpace(username))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNoUser
+	}
+	return nil
+}
+
 // ── Sessions (web UI cookie) ──────────────────────────────────────────────────
 
 // CreateSession issues a random session token; only its hash is stored.
@@ -88,9 +105,9 @@ func (s *Store) FindSession(ctx context.Context, raw string) (*Session, error) {
 	var u User
 	var expires int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT u.id, u.username, sess.expires_at
+		`SELECT u.id, u.username, u.is_admin, sess.expires_at
 		   FROM sessions sess JOIN users u ON u.id = sess.user_id
-		  WHERE sess.token_hash = ?`, hashToken(raw)).Scan(&u.ID, &u.Username, &expires)
+		  WHERE sess.token_hash = ?`, hashToken(raw)).Scan(&u.ID, &u.Username, &u.IsAdmin, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
