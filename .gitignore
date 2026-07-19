@@ -1,0 +1,10 @@
+# Build output
+/vsync-server
+/server
+*.exe
+
+# Runtime data (SQLite db + blob store)
+/data/
+*.db
+*.db-wal
+*.db-shm

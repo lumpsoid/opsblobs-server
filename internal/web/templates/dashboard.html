@@ -1,0 +1,58 @@
+{{define "content"}}
+<h2>API tokens</h2>
+<p class="muted">Use a token as <code>Authorization: Bearer &lt;token&gt;</code> in the Obsidian plugin's
+server settings. The token grants access to every vault under your account.</p>
+
+{{if .NewToken}}
+<div class="flash ok">
+  <strong>New token created — copy it now, it won't be shown again:</strong>
+  <span class="token">{{.NewToken}}</span>
+</div>
+{{end}}
+
+<form method="post" action="/tokens" class="card">
+  <label>Token name <input type="text" name="name" placeholder="e.g. laptop, phone" required></label>
+  <button type="submit">Create token</button>
+</form>
+
+{{if .Tokens}}
+<table>
+  <tr><th>Name</th><th>Prefix</th><th>Created</th><th>Last used</th><th></th></tr>
+  {{range .Tokens}}
+  <tr>
+    <td>{{.Name}}</td>
+    <td><code>{{.Prefix}}…</code></td>
+    <td class="muted">{{fmtTime .CreatedAt}}</td>
+    <td class="muted">{{if .LastUsedAt}}{{fmtTime .LastUsedAt}}{{else}}never{{end}}</td>
+    <td>
+      <form method="post" action="/tokens/delete" onsubmit="return confirm('Revoke this token?')">
+        <input type="hidden" name="id" value="{{.ID}}">
+        <button class="danger" type="submit">Revoke</button>
+      </form>
+    </td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="muted">No tokens yet.</p>
+{{end}}
+
+<h2>Vaults</h2>
+<p class="muted">Vaults appear here once a device syncs. A vault is claimed by the first account
+that touches it.</p>
+{{if .Vaults}}
+<table>
+  <tr><th>Vault ID</th><th>Ops (head seq)</th><th>Blobs</th><th>Blob size</th></tr>
+  {{range .Vaults}}
+  <tr>
+    <td><code>{{.VaultID}}</code></td>
+    <td>{{.OpCount}} ({{.HeadSeq}})</td>
+    <td>{{.BlobCount}}</td>
+    <td class="muted">{{fmtBytes .BlobBytes}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="muted">No vaults yet.</p>
+{{end}}
+{{end}}

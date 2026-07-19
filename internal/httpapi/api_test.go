@@ -1,0 +1,332 @@
+package httpapi_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"github.com/lumpsoid/obsidian-sync-server/internal/config"
+	"github.com/lumpsoid/obsidian-sync-server/internal/httpapi"
+	"github.com/lumpsoid/obsidian-sync-server/internal/store"
+)
+
+// harness spins up a real store (temp dir) behind the HTTP API, with one
+// registered user + token.
+type harness struct {
+	t      *testing.T
+	srv    *httptest.Server
+	token  string
+	store  *store.Store
+	userID int64
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "test.db"), filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		MaxBlobSize: 1024, MaxOpsPerPost: 3,
+		DefaultPullLimit: 2, MaxPullLimit: 10,
+	}
+	u, err := st.CreateUser(context.Background(), "alice", "password123")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	token, err := st.CreateAPIToken(context.Background(), u.ID, "test")
+	if err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+
+	api := &httpapi.API{Store: st, Cfg: cfg}
+	mux := http.NewServeMux()
+	api.Register(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return &harness{t: t, srv: srv, token: token, store: st, userID: u.ID}
+}
+
+func (h *harness) do(method, path string, body []byte, token string) *http.Response {
+	h.t.Helper()
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, h.srv.URL+path, r)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return resp
+}
+
+func (h *harness) jsonReq(method, path string, payload any) *http.Response {
+	b, _ := json.Marshal(payload)
+	return h.do(method, path, b, h.token)
+}
+
+func decode[T any](t *testing.T, resp *http.Response) T {
+	t.Helper()
+	defer resp.Body.Close()
+	var v T
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return v
+}
+
+const vault = "vault-1"
+
+func opsPath() string          { return "/v1/vaults/" + vault + "/ops" }
+func blobPath(h string) string { return "/v1/vaults/" + vault + "/blobs/" + h }
+
+// A valid blinded-hash-shaped key (hex).
+const hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const hashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+func TestAuthRequired(t *testing.T) {
+	h := newHarness(t)
+	// No token.
+	resp := h.do("GET", opsPath()+"?since=0", nil, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no token: want 401, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	// Bad token.
+	resp = h.do("GET", opsPath()+"?since=0", nil, "vsk_nope")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad token: want 401, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestVaultOwnershipIsolation(t *testing.T) {
+	h := newHarness(t)
+	// alice claims the vault by appending.
+	resp := h.jsonReq("POST", opsPath(), map[string]any{
+		"baseCursor": 0,
+		"ops":        []map[string]any{{"clientOpId": "a:1", "ciphertext": "Zg==", "blobRefs": []string{}}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("alice append: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// bob (different account/token) must not access alice's vault.
+	bob, _ := h.store.CreateUser(context.Background(), "bob", "password123")
+	bobToken, _ := h.store.CreateAPIToken(context.Background(), bob.ID, "t")
+	resp = h.do("GET", opsPath()+"?since=0", nil, bobToken)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bob access: want 403, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestAppendPullRoundtripAndSeq(t *testing.T) {
+	h := newHarness(t)
+	// Append op with no blob refs.
+	resp := h.jsonReq("POST", opsPath(), map[string]any{
+		"baseCursor": 0,
+		"ops":        []map[string]any{{"clientOpId": "a:1", "ciphertext": "b3Ax", "blobRefs": []string{}}},
+	})
+	var ar struct {
+		Assigned []struct {
+			ClientOpId string
+			Seq        int64
+		} `json:"assigned"`
+		HeadCursor int64 `json:"headCursor"`
+	}
+	ar = decode[struct {
+		Assigned []struct {
+			ClientOpId string
+			Seq        int64
+		} `json:"assigned"`
+		HeadCursor int64 `json:"headCursor"`
+	}](t, resp)
+	if len(ar.Assigned) != 1 || ar.Assigned[0].Seq != 1 || ar.HeadCursor != 1 {
+		t.Fatalf("first append: %+v", ar)
+	}
+
+	// Pull from 0 → see it.
+	resp = h.do("GET", opsPath()+"?since=0", nil, h.token)
+	pr := decode[struct {
+		Ops []struct {
+			Seq        int64  `json:"seq"`
+			Ciphertext string `json:"ciphertext"`
+		} `json:"ops"`
+		NextCursor int64 `json:"nextCursor"`
+		HasMore    bool  `json:"hasMore"`
+	}](t, resp)
+	if len(pr.Ops) != 1 || pr.Ops[0].Seq != 1 || pr.Ops[0].Ciphertext != "b3Ax" || pr.NextCursor != 1 {
+		t.Fatalf("pull: %+v", pr)
+	}
+}
+
+func TestIdempotentAppend(t *testing.T) {
+	h := newHarness(t)
+	payload := map[string]any{
+		"baseCursor": 0,
+		"ops":        []map[string]any{{"clientOpId": "a:1", "ciphertext": "eA==", "blobRefs": []string{}}},
+	}
+	type appendResp struct {
+		Assigned []struct {
+			ClientOpId string `json:"clientOpId"`
+			Seq        int64  `json:"seq"`
+		} `json:"assigned"`
+		HeadCursor int64 `json:"headCursor"`
+	}
+	first := decode[appendResp](t, h.jsonReq("POST", opsPath(), payload))
+	second := decode[appendResp](t, h.jsonReq("POST", opsPath(), payload))
+	if first.Assigned[0].Seq != 1 || second.Assigned[0].Seq != 1 {
+		t.Fatalf("idempotency broken: %+v %+v", first, second)
+	}
+	// Only one op should exist.
+	pr := decode[struct {
+		Ops []json.RawMessage `json:"ops"`
+	}](t, h.do("GET", opsPath()+"?since=0", nil, h.token))
+	if len(pr.Ops) != 1 {
+		t.Fatalf("double append: %d ops", len(pr.Ops))
+	}
+}
+
+func TestMissingBlobIs422(t *testing.T) {
+	h := newHarness(t)
+	resp := h.jsonReq("POST", opsPath(), map[string]any{
+		"baseCursor": 0,
+		"ops":        []map[string]any{{"clientOpId": "a:1", "ciphertext": "eA==", "blobRefs": []string{hashA}}},
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("missing blob: want 422, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Upload the blob, then the append succeeds.
+	put := h.do("PUT", blobPath(hashA), []byte("ciphertext-bytes"), h.token)
+	if put.StatusCode != http.StatusCreated {
+		t.Fatalf("put blob: want 201, got %d", put.StatusCode)
+	}
+	put.Body.Close()
+
+	resp = h.jsonReq("POST", opsPath(), map[string]any{
+		"baseCursor": 0,
+		"ops":        []map[string]any{{"clientOpId": "a:1", "ciphertext": "eA==", "blobRefs": []string{hashA}}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("append after upload: want 200, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestBlobLifecycleAndDedup(t *testing.T) {
+	h := newHarness(t)
+	// check → missing both
+	chk := decode[struct {
+		Missing []string `json:"missing"`
+	}](t,
+		h.jsonReq("POST", "/v1/vaults/"+vault+"/blobs:check", map[string]any{"hashes": []string{hashA, hashB}}))
+	if len(chk.Missing) != 2 {
+		t.Fatalf("check: want 2 missing, got %v", chk.Missing)
+	}
+	// upload A
+	put := h.do("PUT", blobPath(hashA), []byte("hello"), h.token)
+	if put.StatusCode != http.StatusCreated {
+		t.Fatalf("put A: %d", put.StatusCode)
+	}
+	put.Body.Close()
+	// re-put A → 200 (dedup)
+	put = h.do("PUT", blobPath(hashA), []byte("hello"), h.token)
+	if put.StatusCode != http.StatusOK {
+		t.Fatalf("re-put A: want 200, got %d", put.StatusCode)
+	}
+	put.Body.Close()
+	// check → only B missing
+	chk = decode[struct {
+		Missing []string `json:"missing"`
+	}](t,
+		h.jsonReq("POST", "/v1/vaults/"+vault+"/blobs:check", map[string]any{"hashes": []string{hashA, hashB}}))
+	if len(chk.Missing) != 1 || chk.Missing[0] != hashB {
+		t.Fatalf("check after upload: %v", chk.Missing)
+	}
+	// GET A → bytes
+	get := h.do("GET", blobPath(hashA), nil, h.token)
+	body, _ := io.ReadAll(get.Body)
+	get.Body.Close()
+	if get.StatusCode != 200 || string(body) != "hello" {
+		t.Fatalf("get A: %d %q", get.StatusCode, body)
+	}
+	// GET B → 404
+	get = h.do("GET", blobPath(hashB), nil, h.token)
+	get.Body.Close()
+	if get.StatusCode != http.StatusNotFound {
+		t.Fatalf("get B: want 404, got %d", get.StatusCode)
+	}
+}
+
+func TestPullPagination(t *testing.T) {
+	h := newHarness(t)
+	// Append 3 ops (MaxOpsPerPost=3).
+	h.jsonReq("POST", opsPath(), map[string]any{
+		"baseCursor": 0,
+		"ops": []map[string]any{
+			{"clientOpId": "a:1", "ciphertext": "MQ==", "blobRefs": []string{}},
+			{"clientOpId": "a:2", "ciphertext": "Mg==", "blobRefs": []string{}},
+			{"clientOpId": "a:3", "ciphertext": "Mw==", "blobRefs": []string{}},
+		},
+	}).Body.Close()
+
+	// DefaultPullLimit=2 → first page has 2, hasMore true.
+	type pull struct {
+		Ops []struct {
+			Seq int64 `json:"seq"`
+		} `json:"ops"`
+		NextCursor int64 `json:"nextCursor"`
+		HasMore    bool  `json:"hasMore"`
+	}
+	p1 := decode[pull](t, h.do("GET", opsPath()+"?since=0", nil, h.token))
+	if len(p1.Ops) != 2 || !p1.HasMore || p1.NextCursor != 2 {
+		t.Fatalf("page 1: %+v", p1)
+	}
+	p2 := decode[pull](t, h.do("GET", opsPath()+"?since=2", nil, h.token))
+	if len(p2.Ops) != 1 || p2.HasMore || p2.NextCursor != 3 {
+		t.Fatalf("page 2: %+v", p2)
+	}
+}
+
+func TestLimits(t *testing.T) {
+	h := newHarness(t)
+	// Too many ops (MaxOpsPerPost=3).
+	ops := make([]map[string]any, 4)
+	for i := range ops {
+		ops[i] = map[string]any{"clientOpId": "a:" + string(rune('1'+i)), "ciphertext": "eA==", "blobRefs": []string{}}
+	}
+	resp := h.jsonReq("POST", opsPath(), map[string]any{"baseCursor": 0, "ops": ops})
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many ops: want 413, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Blob too large (MaxBlobSize=1024).
+	big := bytes.Repeat([]byte("x"), 2048)
+	resp = h.do("PUT", blobPath(hashA), big, h.token)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("big blob: want 413, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}

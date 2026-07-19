@@ -1,0 +1,324 @@
+// Package httpapi implements the client↔server sync contract from
+// docs/server-api-spec.md: the oplog (§4) and blob (§5) endpoints, guarded by
+// Bearer-token auth. The server stores only ciphertext and never merges.
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/lumpsoid/obsidian-sync-server/internal/config"
+	"github.com/lumpsoid/obsidian-sync-server/internal/store"
+)
+
+// API holds the dependencies for the sync endpoints.
+type API struct {
+	Store *store.Store
+	Cfg   *config.Config
+	Log   *slog.Logger
+}
+
+// Register wires the five spec endpoints onto mux. All live under
+// /v1/vaults/{vaultId}/ and require a Bearer token.
+func (a *API) Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/vaults/{vaultId}/ops", a.handlePullOps)
+	mux.HandleFunc("POST /v1/vaults/{vaultId}/ops", a.handleAppendOps)
+	mux.HandleFunc("POST /v1/vaults/{vaultId}/blobs:check", a.handleCheckBlobs)
+	mux.HandleFunc("PUT /v1/vaults/{vaultId}/blobs/{hash}", a.handlePutBlob)
+	mux.HandleFunc("GET /v1/vaults/{vaultId}/blobs/{hash}", a.handleGetBlob)
+}
+
+// ── Wire types (field names must match the client, src/network/server-sync.ts) ─
+
+type opRecordJSON struct {
+	Seq        int64    `json:"seq"`
+	DeviceID   string   `json:"deviceId"`
+	TS         int64    `json:"ts"`
+	Ciphertext string   `json:"ciphertext"`
+	BlobRefs   []string `json:"blobRefs"`
+}
+
+type pullResultJSON struct {
+	Ops        []opRecordJSON `json:"ops"`
+	NextCursor int64          `json:"nextCursor"`
+	HasMore    bool           `json:"hasMore"`
+}
+
+type appendOpJSON struct {
+	ClientOpID string   `json:"clientOpId"`
+	Ciphertext string   `json:"ciphertext"`
+	BlobRefs   []string `json:"blobRefs"`
+}
+
+type appendReqJSON struct {
+	BaseCursor int64          `json:"baseCursor"`
+	Ops        []appendOpJSON `json:"ops"`
+}
+
+type assignedJSON struct {
+	ClientOpID string `json:"clientOpId"`
+	Seq        int64  `json:"seq"`
+}
+
+type appendResultJSON struct {
+	Assigned   []assignedJSON `json:"assigned"`
+	HeadCursor int64          `json:"headCursor"`
+}
+
+type checkReqJSON struct {
+	Hashes []string `json:"hashes"`
+}
+
+type checkResJSON struct {
+	Missing []string `json:"missing"`
+}
+
+// ── Auth ──────────────────────────────────────────────────────────────────────
+
+type authedVault struct {
+	user    *store.User
+	vaultID string
+}
+
+// authVault resolves the Bearer token and vault access, writing the appropriate
+// error response and returning ok=false on failure.
+func (a *API) authVault(w http.ResponseWriter, r *http.Request) (authedVault, bool) {
+	token, ok := bearerToken(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "missing or malformed Authorization header")
+		return authedVault{}, false
+	}
+	user, err := a.Store.AuthenticateToken(r.Context(), token)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid token")
+		return authedVault{}, false
+	}
+	vaultID := r.PathValue("vaultId")
+	if vaultID == "" {
+		writeError(w, http.StatusBadRequest, "missing vaultId")
+		return authedVault{}, false
+	}
+	if err := a.Store.EnsureVaultAccess(r.Context(), vaultID, user.ID); err != nil {
+		if errors.Is(err, store.ErrVaultForbidden) {
+			writeError(w, http.StatusForbidden, "vault owned by another account")
+			return authedVault{}, false
+		}
+		a.internalError(w, "ensure vault access", err)
+		return authedVault{}, false
+	}
+	return authedVault{user: user, vaultID: vaultID}, true
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	h := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+		return "", false
+	}
+	return strings.TrimSpace(h[len(prefix):]), true
+}
+
+// ── Handlers ──────────────────────────────────────────────────────────────────
+
+func (a *API) handlePullOps(w http.ResponseWriter, r *http.Request) {
+	av, ok := a.authVault(w, r)
+	if !ok {
+		return
+	}
+	since := parseInt(r.URL.Query().Get("since"), 0)
+	if since < 0 {
+		since = 0
+	}
+	limit := parseInt(r.URL.Query().Get("limit"), int64(a.Cfg.DefaultPullLimit))
+	if limit <= 0 {
+		limit = int64(a.Cfg.DefaultPullLimit)
+	}
+	if limit > int64(a.Cfg.MaxPullLimit) {
+		limit = int64(a.Cfg.MaxPullLimit)
+	}
+
+	ops, nextCursor, hasMore, err := a.Store.PullOps(r.Context(), av.vaultID, since, int(limit))
+	if err != nil {
+		a.internalError(w, "pull ops", err)
+		return
+	}
+	out := pullResultJSON{Ops: make([]opRecordJSON, 0, len(ops)), NextCursor: nextCursor, HasMore: hasMore}
+	for _, op := range ops {
+		out.Ops = append(out.Ops, opRecordJSON{
+			Seq: op.Seq, DeviceID: op.DeviceID, TS: op.TS,
+			Ciphertext: op.Ciphertext, BlobRefs: op.BlobRefs,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *API) handleAppendOps(w http.ResponseWriter, r *http.Request) {
+	av, ok := a.authVault(w, r)
+	if !ok {
+		return
+	}
+	var req appendReqJSON
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	// baseCursor is advisory only — append-only never clobbers, so we always
+	// accept (spec §9.3, resolved: always-accept in v1).
+	if len(req.Ops) > a.Cfg.MaxOpsPerPost {
+		writeError(w, http.StatusRequestEntityTooLarge,
+			"too many ops in one request (max "+strconv.Itoa(a.Cfg.MaxOpsPerPost)+")")
+		return
+	}
+
+	inputs := make([]store.AppendInput, 0, len(req.Ops))
+	for _, op := range req.Ops {
+		if op.ClientOpID == "" || op.Ciphertext == "" {
+			writeError(w, http.StatusBadRequest, "each op needs clientOpId and ciphertext")
+			return
+		}
+		refs := op.BlobRefs
+		if refs == nil {
+			refs = []string{}
+		}
+		inputs = append(inputs, store.AppendInput{
+			ClientOpID: op.ClientOpID,
+			Ciphertext: op.Ciphertext,
+			BlobRefs:   refs,
+		})
+	}
+
+	assigned, head, err := a.Store.AppendOps(r.Context(), av.vaultID, inputs)
+	if err != nil {
+		if errors.Is(err, store.ErrMissingBlob) {
+			// Spec §4.2: reference to an un-uploaded blob → 422; upload blobs first.
+			writeError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		a.internalError(w, "append ops", err)
+		return
+	}
+	out := appendResultJSON{Assigned: make([]assignedJSON, 0, len(assigned)), HeadCursor: head}
+	for _, as := range assigned {
+		out.Assigned = append(out.Assigned, assignedJSON{ClientOpID: as.ClientOpID, Seq: as.Seq})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *API) handleCheckBlobs(w http.ResponseWriter, r *http.Request) {
+	av, ok := a.authVault(w, r)
+	if !ok {
+		return
+	}
+	var req checkReqJSON
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	missing, err := a.Store.CheckBlobs(r.Context(), av.vaultID, req.Hashes)
+	if err != nil {
+		a.internalError(w, "check blobs", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, checkResJSON{Missing: missing})
+}
+
+func (a *API) handlePutBlob(w http.ResponseWriter, r *http.Request) {
+	av, ok := a.authVault(w, r)
+	if !ok {
+		return
+	}
+	hash := r.PathValue("hash")
+	if !store.ValidHash(hash) {
+		writeError(w, http.StatusBadRequest, "invalid blob hash")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, a.Cfg.MaxBlobSize)
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeError(w, http.StatusRequestEntityTooLarge, "blob exceeds max size")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "could not read body")
+		return
+	}
+	created, err := a.Store.WriteBlob(r.Context(), av.vaultID, hash, data)
+	if err != nil {
+		a.internalError(w, "put blob", err)
+		return
+	}
+	if created {
+		w.WriteHeader(http.StatusCreated) // 201
+	} else {
+		w.WriteHeader(http.StatusOK) // 200 already existed
+	}
+}
+
+func (a *API) handleGetBlob(w http.ResponseWriter, r *http.Request) {
+	av, ok := a.authVault(w, r)
+	if !ok {
+		return
+	}
+	hash := r.PathValue("hash")
+	if !store.ValidHash(hash) {
+		writeError(w, http.StatusBadRequest, "invalid blob hash")
+		return
+	}
+	data, err := a.Store.ReadBlob(r.Context(), av.vaultID, hash)
+	if errors.Is(err, store.ErrBlobNotFound) {
+		writeError(w, http.StatusNotFound, "blob not found")
+		return
+	}
+	if err != nil {
+		a.internalError(w, "get blob", err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// ── Small helpers ─────────────────────────────────────────────────────────────
+
+func parseInt(s string, def int64) int64 {
+	if s == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	// 8 MiB is generous for a metadata request (ops carry only base64 ciphertext).
+	r.Body = http.MaxBytesReader(w, r.Body, 8*1024*1024)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return false
+	}
+	return true
+}
+
+func (a *API) internalError(w http.ResponseWriter, ctx string, err error) {
+	if a.Log != nil {
+		a.Log.Error("internal error", "op", ctx, "err", err)
+	}
+	writeError(w, http.StatusInternalServerError, "internal error")
+}

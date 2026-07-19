@@ -1,0 +1,10 @@
+{{define "content"}}
+<h2>Create an account</h2>
+<form class="card" method="post" action="/register">
+  <label>Username <input type="text" name="username" autofocus required></label>
+  <label>Password <input type="password" name="password" required minlength="8"></label>
+  <p class="muted">At least 8 characters.</p>
+  <button type="submit">Register</button>
+</form>
+<p class="muted">Already have an account? <a href="/login">Log in</a>.</p>
+{{end}}

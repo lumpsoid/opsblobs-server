@@ -1,0 +1,49 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · Vault Sync</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+         max-width: 46rem; margin: 0 auto; padding: 1.5rem; line-height: 1.5; }
+  header { display: flex; justify-content: space-between; align-items: baseline;
+           border-bottom: 1px solid #8883; padding-bottom: .75rem; margin-bottom: 1.5rem; }
+  header a { text-decoration: none; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  h2 { font-size: 1.1rem; margin-top: 2rem; }
+  form.card, .card { border: 1px solid #8884; border-radius: 8px; padding: 1.25rem; margin: 1rem 0; }
+  label { display: block; font-size: .85rem; margin-top: .75rem; opacity: .8; }
+  input[type=text], input[type=password] { width: 100%; padding: .5rem; margin-top: .25rem;
+         border: 1px solid #8886; border-radius: 6px; background: transparent; color: inherit; }
+  button { margin-top: 1rem; padding: .5rem 1rem; border-radius: 6px; border: 1px solid #8886;
+           background: #4f7cff; color: #fff; cursor: pointer; font-size: .95rem; }
+  button.danger { background: transparent; color: #d33; border-color: #d336; margin: 0; padding: .3rem .6rem; }
+  .muted { opacity: .65; font-size: .85rem; }
+  .flash { padding: .75rem 1rem; border-radius: 6px; margin: 1rem 0; }
+  .flash.err { background: #d3333322; border: 1px solid #d3336; }
+  .flash.ok  { background: #2a9d3322; border: 1px solid #2a9d36; }
+  code, .token { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .token { display: block; word-break: break-all; background: #8882; padding: .6rem; border-radius: 6px; margin: .5rem 0; }
+  table { width: 100%; border-collapse: collapse; margin-top: .5rem; }
+  th, td { text-align: left; padding: .4rem .3rem; border-bottom: 1px solid #8883; font-size: .9rem; }
+  th { opacity: .7; font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <a href="/"><h1>🔐 Vault Sync</h1></a>
+  <nav>
+    {{if .User}}<span class="muted">{{.User.Username}}</span>
+      <form method="post" action="/logout" style="display:inline; border:0; padding:0; margin:0">
+        <button style="background:transparent;color:inherit;border:0;padding:0 0 0 1rem;margin:0;cursor:pointer">Log out</button>
+      </form>
+    {{end}}
+  </nav>
+</header>
+{{if .Flash}}<div class="flash {{.FlashKind}}">{{.Flash}}</div>{{end}}
+{{template "content" .}}
+</body>
+</html>{{end}}

@@ -1,0 +1,11 @@
+{{define "content"}}
+<h2>Log in</h2>
+<form class="card" method="post" action="/login">
+  <label>Username <input type="text" name="username" autofocus required></label>
+  <label>Password <input type="password" name="password" required></label>
+  <button type="submit">Log in</button>
+</form>
+{{if .AllowRegistration}}
+<p class="muted">No account yet? <a href="/register">Register</a>.</p>
+{{end}}
+{{end}}
