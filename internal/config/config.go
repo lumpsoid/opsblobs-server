@@ -22,6 +22,9 @@ type Config struct {
 
 	// MaxBlobSize caps a single blob upload in bytes (spec §9.6).
 	MaxBlobSize int64
+	// MaxRequestBodySize caps a decoded JSON request body in bytes. Ops carry
+	// only base64 ciphertext, so this is generous for a metadata request.
+	MaxRequestBodySize int64
 	// MaxOpsPerPost caps how many ops one POST /ops may append (spec §9.6).
 	MaxOpsPerPost int
 	// DefaultPullLimit / MaxPullLimit bound GET /ops?limit= (spec §4.1).
@@ -41,21 +44,25 @@ type Config struct {
 // Load reads configuration from environment variables, applying defaults.
 func Load() (*Config, error) {
 	c := &Config{
-		Addr:              env("SYNC_ADDR", ":8080"),
-		DataDir:           env("SYNC_DATA_DIR", "./data"),
-		MaxBlobSize:       envInt64("SYNC_MAX_BLOB_SIZE", 100*1024*1024),
-		MaxOpsPerPost:     int(envInt64("SYNC_MAX_OPS_PER_POST", 1000)),
-		DefaultPullLimit:  int(envInt64("SYNC_DEFAULT_PULL_LIMIT", 500)),
-		MaxPullLimit:      int(envInt64("SYNC_MAX_PULL_LIMIT", 2000)),
-		SessionTTL:        time.Duration(envInt64("SYNC_SESSION_TTL_HOURS", 720)) * time.Hour,
-		CookieSecure:      envBool("SYNC_COOKIE_SECURE", false),
-		AllowRegistration: envBool("SYNC_ALLOW_REGISTRATION", true),
+		Addr:               env("SYNC_ADDR", ":8080"),
+		DataDir:            env("SYNC_DATA_DIR", "./data"),
+		MaxBlobSize:        envInt64("SYNC_MAX_BLOB_SIZE", 100*1024*1024),
+		MaxRequestBodySize: envInt64("SYNC_MAX_REQUEST_BODY_SIZE", 8*1024*1024),
+		MaxOpsPerPost:      int(envInt64("SYNC_MAX_OPS_PER_POST", 1000)),
+		DefaultPullLimit:   int(envInt64("SYNC_DEFAULT_PULL_LIMIT", 500)),
+		MaxPullLimit:       int(envInt64("SYNC_MAX_PULL_LIMIT", 2000)),
+		SessionTTL:         time.Duration(envInt64("SYNC_SESSION_TTL_HOURS", 720)) * time.Hour,
+		CookieSecure:       envBool("SYNC_COOKIE_SECURE", false),
+		AllowRegistration:  envBool("SYNC_ALLOW_REGISTRATION", true),
 	}
 	c.DBPath = env("SYNC_DB_PATH", filepath.Join(c.DataDir, "vault-sync.db"))
 	c.BlobDir = env("SYNC_BLOB_DIR", filepath.Join(c.DataDir, "blobs"))
 
 	if c.MaxBlobSize <= 0 {
 		return nil, fmt.Errorf("SYNC_MAX_BLOB_SIZE must be positive")
+	}
+	if c.MaxRequestBodySize <= 0 {
+		return nil, fmt.Errorf("SYNC_MAX_REQUEST_BODY_SIZE must be positive")
 	}
 	if c.MaxOpsPerPost <= 0 {
 		return nil, fmt.Errorf("SYNC_MAX_OPS_PER_POST must be positive")

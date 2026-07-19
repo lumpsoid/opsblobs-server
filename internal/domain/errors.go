@@ -24,6 +24,9 @@ var (
 	// ErrMissingBlob is returned when an op references a blob that was never
 	// uploaded (spec §4.2 → HTTP 422). Push blobs before ops.
 	ErrMissingBlob = errors.New("referenced blob not present")
+	// ErrBatchTooLarge is returned when a single POST /ops carries more ops than
+	// the configured MaxOpsPerPost (spec §9.6 → HTTP 413).
+	ErrBatchTooLarge = errors.New("too many ops in one request")
 	// ErrVaultForbidden is returned when a token's owner does not own the vault.
 	ErrVaultForbidden = errors.New("vault owned by another account")
 

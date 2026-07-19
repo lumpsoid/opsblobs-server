@@ -165,12 +165,13 @@ func (a *API) handleAppendOps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req appendReqJSON
-	if !decodeJSON(w, r, &req) {
+	if !a.decodeJSON(w, r, &req) {
 		return
 	}
 	// baseCursor is advisory only — append-only never clobbers, so we always
-	// accept (spec §9.3, resolved: always-accept in v1).
-	if len(req.Ops) > a.Cfg.MaxOpsPerPost {
+	// accept (spec §9.3, resolved: always-accept in v1). The batch-size cap is a
+	// named domain rule (contract §3); the handler only maps its verdict to HTTP.
+	if err := domain.CheckBatchSize(len(req.Ops), a.Cfg.MaxOpsPerPost); err != nil {
 		writeError(w, http.StatusRequestEntityTooLarge,
 			"too many ops in one request (max "+strconv.Itoa(a.Cfg.MaxOpsPerPost)+")")
 		return
@@ -216,7 +217,7 @@ func (a *API) handleCheckBlobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req checkReqJSON
-	if !decodeJSON(w, r, &req) {
+	if !a.decodeJSON(w, r, &req) {
 		return
 	}
 	// Parse each key at the seam. A syntactically-invalid key can't name a blob
@@ -323,9 +324,8 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	// 8 MiB is generous for a metadata request (ops carry only base64 ciphertext).
-	r.Body = http.MaxBytesReader(w, r.Body, 8*1024*1024)
+func (a *API) decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, a.Cfg.MaxRequestBodySize)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(v); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")

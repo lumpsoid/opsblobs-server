@@ -56,7 +56,7 @@ func newHarness(t *testing.T) *harness {
 	t.Cleanup(func() { _ = st.Close() })
 
 	cfg := &config.Config{
-		MaxBlobSize: 1024, MaxOpsPerPost: 3,
+		MaxBlobSize: 1024, MaxRequestBodySize: 1 << 20, MaxOpsPerPost: 3,
 		DefaultPullLimit: 2, MaxPullLimit: 10,
 	}
 	u := mkUser(t, st, "alice", "password123")

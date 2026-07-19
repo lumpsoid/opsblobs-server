@@ -392,6 +392,8 @@ The handler parses query strings (plumbing) then calls `ResolvePullWindow`
 
 ## F4 — Size/count limits enforced inline in the shell (incl. a hardcoded magic number)
 
+**Status: DONE** (see "Outcome" at the end of this finding).
+
 **Severity:** medium. **Violates:** §2, §3 (name every rule / no inline magic).
 
 ### Current state
@@ -425,6 +427,29 @@ The handler parses query strings (plumbing) then calls `ResolvePullWindow`
 
 - No numeric literal for a size/count limit remains in `internal/httpapi`.
 - Every limit has a named config field or a named domain constant.
+
+### Outcome (applied)
+
+- `internal/config/config.go`: new named field `MaxRequestBodySize int64` (env
+  `SYNC_MAX_REQUEST_BODY_SIZE`, default `8*1024*1024`) with a positive-value
+  check at `Load`. The 8 MiB JSON-body cap now has one home.
+- `internal/httpapi/api.go`: `decodeJSON` became the method `(*API).decodeJSON`
+  and reads `a.Cfg.MaxRequestBodySize` — the `8*1024*1024` literal is gone. Both
+  call sites (`handleAppendOps`, `handleCheckBlobs`) updated.
+- New `internal/domain/batch.go`: `CheckBatchSize(n, max int) error` — the named
+  home of the batch cap, returning the new typed `domain.ErrBatchTooLarge`
+  (added to `errors.go`). `handleAppendOps` now calls the policy and only maps
+  the verdict to `413 Request Entity Too Large`; the raw `if len(req.Ops) > …`
+  business `if` is gone from the shell.
+- The blob-upload cap already used the named `a.Cfg.MaxBlobSize` via
+  `MaxBytesReader` (left as-is). A grep confirms the only size args in httpapi
+  are now `a.Cfg.MaxBlobSize` and `a.Cfg.MaxRequestBodySize` — no numeric
+  literals.
+- The httpapi test config sets `MaxRequestBodySize` so bodies aren't capped at
+  zero. New `internal/domain/batch_test.go` table-tests `CheckBatchSize`
+  (under/at/empty/over) with plain ints. The existing `TestMaxOpsPerPost`-style
+  413 path passes unchanged.
+- `go build ./...`, `go vet ./...`, and `go test ./...` all pass.
 
 ---
 
