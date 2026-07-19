@@ -47,15 +47,6 @@ func (s *Store) EnsureVaultAccess(ctx context.Context, vaultID string, userID in
 	}
 }
 
-// VaultInfo summarises a vault for the dashboard.
-type VaultInfo struct {
-	VaultID   string
-	HeadSeq   int64
-	OpCount   int64
-	BlobCount int64
-	BlobBytes int64
-}
-
 // ListVaults returns the vaults owned by a user with basic usage stats.
 func (s *Store) ListVaults(ctx context.Context, userID int64) ([]VaultInfo, error) {
 	rows, err := s.db.QueryContext(ctx,
@@ -80,29 +71,6 @@ func (s *Store) ListVaults(ctx context.Context, userID int64) ([]VaultInfo, erro
 }
 
 // ── Oplog ─────────────────────────────────────────────────────────────────────
-
-// StoredOp is one server-sequenced op as pulled from the log.
-type StoredOp struct {
-	Seq        int64
-	DeviceID   string
-	TS         int64
-	Ciphertext string
-	BlobRefs   []string
-}
-
-// AppendInput is one op a client wants to append.
-type AppendInput struct {
-	ClientOpID string
-	DeviceID   string
-	Ciphertext string
-	BlobRefs   []string
-}
-
-// Assigned maps a clientOpId to the seq the server gave it.
-type Assigned struct {
-	ClientOpID string
-	Seq        int64
-}
 
 // PullOps returns ops with seq > since, ascending, up to limit. The batch is
 // atomic w.r.t. a single append transaction.

@@ -1,0 +1,73 @@
+package domain
+
+import (
+	"context"
+	"time"
+)
+
+// Ports are the narrow, single-purpose abstractions the shells depend on
+// (contract §5). Each names one capability; a shell lists exactly the ports it
+// uses. The store is one implementation — an in-memory or fake implementation
+// of any single port is cheap because none of them bundle unrelated calls.
+
+// ── Sync API ports (internal/httpapi) ──────────────────────────────────────────
+
+// TokenAuthenticator resolves a Bearer token to its owning user.
+type TokenAuthenticator interface {
+	AuthenticateToken(ctx context.Context, plaintext string) (*User, error)
+}
+
+// VaultAccess claims a vault for a user on first use, or verifies the existing
+// owner (returns ErrVaultForbidden on mismatch).
+type VaultAccess interface {
+	EnsureVaultAccess(ctx context.Context, vaultID string, userID int64) error
+}
+
+// OpLogReader pulls server-sequenced ops from a vault's log.
+type OpLogReader interface {
+	PullOps(ctx context.Context, vaultID string, since int64, limit int) (ops []StoredOp, nextCursor int64, hasMore bool, err error)
+}
+
+// OpLogAppender appends ops to a vault's log, assigning monotonic seqs. Returns
+// ErrMissingBlob if any op references an un-uploaded blob.
+type OpLogAppender interface {
+	AppendOps(ctx context.Context, vaultID string, ops []AppendInput) (assigned []Assigned, head int64, err error)
+}
+
+// BlobStore stores and retrieves content-addressed blob bytes.
+type BlobStore interface {
+	WriteBlob(ctx context.Context, vaultID, hash string, data []byte) (created bool, err error)
+	ReadBlob(ctx context.Context, vaultID, hash string) ([]byte, error)
+	CheckBlobs(ctx context.Context, vaultID string, hashes []string) (missing []string, err error)
+}
+
+// ── Account UI ports (internal/web) ─────────────────────────────────────────────
+
+// AccountRegistrar creates new user accounts.
+type AccountRegistrar interface {
+	CreateUser(ctx context.Context, username, password string) (*User, error)
+}
+
+// PasswordAuthenticator verifies a username/password pair.
+type PasswordAuthenticator interface {
+	Authenticate(ctx context.Context, username, password string) (*User, error)
+}
+
+// SessionStore issues, resolves, and revokes web-UI session cookies.
+type SessionStore interface {
+	CreateSession(ctx context.Context, userID int64, ttl time.Duration) (string, error)
+	UserForSession(ctx context.Context, raw string) (*User, error)
+	DeleteSession(ctx context.Context, raw string) error
+}
+
+// TokenAdmin mints, lists, and revokes a user's API tokens.
+type TokenAdmin interface {
+	CreateAPIToken(ctx context.Context, userID int64, name string) (plaintext string, err error)
+	ListAPITokens(ctx context.Context, userID int64) ([]APIToken, error)
+	DeleteAPIToken(ctx context.Context, userID, tokenID int64) error
+}
+
+// VaultLister lists the vaults a user owns with usage stats.
+type VaultLister interface {
+	ListVaults(ctx context.Context, userID int64) ([]VaultInfo, error)
+}

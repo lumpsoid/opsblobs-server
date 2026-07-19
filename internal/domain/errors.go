@@ -1,0 +1,28 @@
+package domain
+
+import "errors"
+
+// Cross-boundary domain errors. Shells branch on these with errors.Is; the
+// store package returns them (and re-exports them as aliases so its own method
+// bodies keep compiling — see internal/store/store.go).
+var (
+	// ErrUserExists is returned when a username is already taken.
+	ErrUserExists = errors.New("username already taken")
+	// ErrNoUser is returned when no account matches a username.
+	ErrNoUser = errors.New("no such user")
+	// ErrBadPassword is returned when a password does not match.
+	ErrBadPassword = errors.New("incorrect password")
+	// ErrInvalidToken is returned for an unknown or malformed Bearer token.
+	ErrInvalidToken = errors.New("invalid or unknown token")
+
+	// ErrMissingBlob is returned when an op references a blob that was never
+	// uploaded (spec §4.2 → HTTP 422). Push blobs before ops.
+	ErrMissingBlob = errors.New("referenced blob not present")
+	// ErrVaultForbidden is returned when a token's owner does not own the vault.
+	ErrVaultForbidden = errors.New("vault owned by another account")
+
+	// ErrBlobNotFound is returned when a blob hash is absent (→ HTTP 404).
+	ErrBlobNotFound = errors.New("blob not found")
+	// ErrInvalidHash is returned for a blob key that isn't a plausible hex hash.
+	ErrInvalidHash = errors.New("invalid blob hash")
+)

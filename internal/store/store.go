@@ -7,12 +7,13 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 
 	_ "modernc.org/sqlite"
 )
@@ -20,12 +21,28 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-// ErrMissingBlob is returned by AppendOps when an op references a blob that was
-// never uploaded (spec §4.2 → HTTP 422). Push blobs before ops.
-var ErrMissingBlob = errors.New("referenced blob not present")
+// The domain package owns the canonical business types and errors. These
+// aliases re-export them so the store's own method signatures and bodies keep
+// compiling unchanged; callers should prefer the domain.* names directly.
+type (
+	User        = domain.User
+	APIToken    = domain.APIToken
+	VaultInfo   = domain.VaultInfo
+	StoredOp    = domain.StoredOp
+	AppendInput = domain.AppendInput
+	Assigned    = domain.Assigned
+)
 
-// ErrVaultForbidden is returned when a token's owner does not own the vault.
-var ErrVaultForbidden = errors.New("vault owned by another account")
+var (
+	ErrUserExists     = domain.ErrUserExists
+	ErrNoUser         = domain.ErrNoUser
+	ErrBadPassword    = domain.ErrBadPassword
+	ErrInvalidToken   = domain.ErrInvalidToken
+	ErrMissingBlob    = domain.ErrMissingBlob
+	ErrVaultForbidden = domain.ErrVaultForbidden
+	ErrBlobNotFound   = domain.ErrBlobNotFound
+	ErrInvalidHash    = domain.ErrInvalidHash
+)
 
 // Store owns the database handle and the blob directory.
 type Store struct {
@@ -66,6 +83,22 @@ func Open(dbPath, blobDir string) (*Store, error) {
 	}
 	return &Store{db: db, blobDir: blobDir}, nil
 }
+
+// Compile-time proof that Store implements every domain port. The shells depend
+// only on these narrow interfaces (contract §5); this block fails to build if a
+// method signature ever drifts from its port.
+var (
+	_ domain.TokenAuthenticator    = (*Store)(nil)
+	_ domain.VaultAccess           = (*Store)(nil)
+	_ domain.OpLogReader           = (*Store)(nil)
+	_ domain.OpLogAppender         = (*Store)(nil)
+	_ domain.BlobStore             = (*Store)(nil)
+	_ domain.AccountRegistrar      = (*Store)(nil)
+	_ domain.PasswordAuthenticator = (*Store)(nil)
+	_ domain.SessionStore          = (*Store)(nil)
+	_ domain.TokenAdmin            = (*Store)(nil)
+	_ domain.VaultLister           = (*Store)(nil)
+)
 
 // Close releases the database handle.
 func (s *Store) Close() error { return s.db.Close() }

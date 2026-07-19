@@ -13,14 +13,21 @@ import (
 	"strings"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
+	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 	"github.com/lumpsoid/obsidian-sync-server/internal/store"
 )
 
-// API holds the dependencies for the sync endpoints.
+// API holds the dependencies for the sync endpoints. Each is a narrow,
+// single-purpose port (contract §5); the concrete store satisfies all of them,
+// but this feature only sees the capabilities it uses.
 type API struct {
-	Store *store.Store
-	Cfg   *config.Config
-	Log   *slog.Logger
+	Auth   domain.TokenAuthenticator
+	Vaults domain.VaultAccess
+	OpsR   domain.OpLogReader
+	OpsW   domain.OpLogAppender
+	Blobs  domain.BlobStore
+	Cfg    *config.Config
+	Log    *slog.Logger
 }
 
 // Register wires the five spec endpoints onto mux. All live under
@@ -81,7 +88,7 @@ type checkResJSON struct {
 // ── Auth ──────────────────────────────────────────────────────────────────────
 
 type authedVault struct {
-	user    *store.User
+	user    *domain.User
 	vaultID string
 }
 
@@ -93,7 +100,7 @@ func (a *API) authVault(w http.ResponseWriter, r *http.Request) (authedVault, bo
 		writeError(w, http.StatusUnauthorized, "missing or malformed Authorization header")
 		return authedVault{}, false
 	}
-	user, err := a.Store.AuthenticateToken(r.Context(), token)
+	user, err := a.Auth.AuthenticateToken(r.Context(), token)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "invalid token")
 		return authedVault{}, false
@@ -103,8 +110,8 @@ func (a *API) authVault(w http.ResponseWriter, r *http.Request) (authedVault, bo
 		writeError(w, http.StatusBadRequest, "missing vaultId")
 		return authedVault{}, false
 	}
-	if err := a.Store.EnsureVaultAccess(r.Context(), vaultID, user.ID); err != nil {
-		if errors.Is(err, store.ErrVaultForbidden) {
+	if err := a.Vaults.EnsureVaultAccess(r.Context(), vaultID, user.ID); err != nil {
+		if errors.Is(err, domain.ErrVaultForbidden) {
 			writeError(w, http.StatusForbidden, "vault owned by another account")
 			return authedVault{}, false
 		}
@@ -142,7 +149,7 @@ func (a *API) handlePullOps(w http.ResponseWriter, r *http.Request) {
 		limit = int64(a.Cfg.MaxPullLimit)
 	}
 
-	ops, nextCursor, hasMore, err := a.Store.PullOps(r.Context(), av.vaultID, since, int(limit))
+	ops, nextCursor, hasMore, err := a.OpsR.PullOps(r.Context(), av.vaultID, since, int(limit))
 	if err != nil {
 		a.internalError(w, "pull ops", err)
 		return
@@ -174,7 +181,7 @@ func (a *API) handleAppendOps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	inputs := make([]store.AppendInput, 0, len(req.Ops))
+	inputs := make([]domain.AppendInput, 0, len(req.Ops))
 	for _, op := range req.Ops {
 		if op.ClientOpID == "" || op.Ciphertext == "" {
 			writeError(w, http.StatusBadRequest, "each op needs clientOpId and ciphertext")
@@ -184,16 +191,16 @@ func (a *API) handleAppendOps(w http.ResponseWriter, r *http.Request) {
 		if refs == nil {
 			refs = []string{}
 		}
-		inputs = append(inputs, store.AppendInput{
+		inputs = append(inputs, domain.AppendInput{
 			ClientOpID: op.ClientOpID,
 			Ciphertext: op.Ciphertext,
 			BlobRefs:   refs,
 		})
 	}
 
-	assigned, head, err := a.Store.AppendOps(r.Context(), av.vaultID, inputs)
+	assigned, head, err := a.OpsW.AppendOps(r.Context(), av.vaultID, inputs)
 	if err != nil {
-		if errors.Is(err, store.ErrMissingBlob) {
+		if errors.Is(err, domain.ErrMissingBlob) {
 			// Spec §4.2: reference to an un-uploaded blob → 422; upload blobs first.
 			writeError(w, http.StatusUnprocessableEntity, err.Error())
 			return
@@ -217,7 +224,7 @@ func (a *API) handleCheckBlobs(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	missing, err := a.Store.CheckBlobs(r.Context(), av.vaultID, req.Hashes)
+	missing, err := a.Blobs.CheckBlobs(r.Context(), av.vaultID, req.Hashes)
 	if err != nil {
 		a.internalError(w, "check blobs", err)
 		return
@@ -246,7 +253,7 @@ func (a *API) handlePutBlob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "could not read body")
 		return
 	}
-	created, err := a.Store.WriteBlob(r.Context(), av.vaultID, hash, data)
+	created, err := a.Blobs.WriteBlob(r.Context(), av.vaultID, hash, data)
 	if err != nil {
 		a.internalError(w, "put blob", err)
 		return
@@ -268,8 +275,8 @@ func (a *API) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid blob hash")
 		return
 	}
-	data, err := a.Store.ReadBlob(r.Context(), av.vaultID, hash)
-	if errors.Is(err, store.ErrBlobNotFound) {
+	data, err := a.Blobs.ReadBlob(r.Context(), av.vaultID, hash)
+	if errors.Is(err, domain.ErrBlobNotFound) {
 		writeError(w, http.StatusNotFound, "blob not found")
 		return
 	}

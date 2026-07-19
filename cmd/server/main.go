@@ -35,12 +35,17 @@ func main() {
 	}
 	defer st.Close()
 
-	webUI, err := web.New(st, cfg, log)
+	webUI, err := web.New(web.Deps{
+		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st,
+	}, cfg, log)
 	if err != nil {
 		log.Error("init web ui", "err", err)
 		os.Exit(1)
 	}
-	api := &httpapi.API{Store: st, Cfg: cfg, Log: log}
+	api := &httpapi.API{
+		Auth: st, Vaults: st, OpsR: st, OpsW: st, Blobs: st,
+		Cfg: cfg, Log: log,
+	}
 
 	mux := http.NewServeMux()
 	api.Register(mux)

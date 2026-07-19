@@ -4,6 +4,7 @@ package web
 
 import (
 	"embed"
+	"errors"
 	"fmt"
 	"html/template"
 	"log/slog"
@@ -12,7 +13,7 @@ import (
 	"time"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
-	"github.com/lumpsoid/obsidian-sync-server/internal/store"
+	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 )
 
 //go:embed templates/*.html
@@ -20,17 +21,33 @@ var templatesFS embed.FS
 
 const sessionCookie = "vsync_session"
 
+// Deps are the narrow ports the account UI needs (contract §5). The concrete
+// store satisfies all of them; New lists exactly the capabilities this feature
+// uses.
+type Deps struct {
+	Accounts domain.AccountRegistrar
+	Auth     domain.PasswordAuthenticator
+	Sessions domain.SessionStore
+	Tokens   domain.TokenAdmin
+	Vaults   domain.VaultLister
+}
+
 // Web holds the dependencies for the account UI.
 type Web struct {
-	Store *store.Store
-	Cfg   *config.Config
-	Log   *slog.Logger
+	Cfg *config.Config
+	Log *slog.Logger
+
+	accounts domain.AccountRegistrar
+	auth     domain.PasswordAuthenticator
+	sessions domain.SessionStore
+	tokens   domain.TokenAdmin
+	vaults   domain.VaultLister
 
 	tpl map[string]*template.Template
 }
 
 // New parses the templates and returns a ready Web handler.
-func New(st *store.Store, cfg *config.Config, log *slog.Logger) (*Web, error) {
+func New(deps Deps, cfg *config.Config, log *slog.Logger) (*Web, error) {
 	funcs := template.FuncMap{
 		"fmtTime":  func(t time.Time) string { return t.Format("2006-01-02 15:04") },
 		"fmtBytes": humanBytes,
@@ -45,7 +62,11 @@ func New(st *store.Store, cfg *config.Config, log *slog.Logger) (*Web, error) {
 		}
 		tpl[p] = t
 	}
-	return &Web{Store: st, Cfg: cfg, Log: log, tpl: tpl}, nil
+	return &Web{
+		Cfg: cfg, Log: log, tpl: tpl,
+		accounts: deps.Accounts, auth: deps.Auth, sessions: deps.Sessions,
+		tokens: deps.Tokens, vaults: deps.Vaults,
+	}, nil
 }
 
 // Register wires the web routes onto mux.
@@ -65,13 +86,13 @@ func (web *Web) Register(mux *http.ServeMux) {
 
 type view struct {
 	Title             string
-	User              *store.User
+	User              *domain.User
 	Flash             string
 	FlashKind         string // "ok" | "err"
 	AllowRegistration bool
 	// dashboard fields
-	Tokens   []store.APIToken
-	Vaults   []store.VaultInfo
+	Tokens   []domain.APIToken
+	Vaults   []domain.VaultInfo
 	NewToken string
 }
 
@@ -90,12 +111,12 @@ func (web *Web) render(w http.ResponseWriter, page string, v view) {
 
 // ── Session helpers ───────────────────────────────────────────────────────────
 
-func (web *Web) currentUser(r *http.Request) *store.User {
+func (web *Web) currentUser(r *http.Request) *domain.User {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
 		return nil
 	}
-	u, err := web.Store.UserForSession(r.Context(), c.Value)
+	u, err := web.sessions.UserForSession(r.Context(), c.Value)
 	if err != nil {
 		return nil
 	}
@@ -103,7 +124,7 @@ func (web *Web) currentUser(r *http.Request) *store.User {
 }
 
 func (web *Web) setSession(w http.ResponseWriter, r *http.Request, userID int64) error {
-	raw, err := web.Store.CreateSession(r.Context(), userID, web.Cfg.SessionTTL)
+	raw, err := web.sessions.CreateSession(r.Context(), userID, web.Cfg.SessionTTL)
 	if err != nil {
 		return err
 	}
@@ -121,7 +142,7 @@ func (web *Web) setSession(w http.ResponseWriter, r *http.Request, userID int64)
 
 func (web *Web) clearSession(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
-		_ = web.Store.DeleteSession(r.Context(), c.Value)
+		_ = web.sessions.DeleteSession(r.Context(), c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
 }
@@ -149,7 +170,7 @@ func (web *Web) handleLoginForm(w http.ResponseWriter, r *http.Request) {
 }
 
 func (web *Web) handleLogin(w http.ResponseWriter, r *http.Request) {
-	user, err := web.Store.Authenticate(r.Context(), r.FormValue("username"), r.FormValue("password"))
+	user, err := web.auth.Authenticate(r.Context(), r.FormValue("username"), r.FormValue("password"))
 	if err != nil {
 		web.render(w, "login", view{Title: "Log in", Flash: "Invalid username or password.", FlashKind: "err"})
 		return
@@ -174,10 +195,10 @@ func (web *Web) handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	user, err := web.Store.CreateUser(r.Context(), r.FormValue("username"), r.FormValue("password"))
+	user, err := web.accounts.CreateUser(r.Context(), r.FormValue("username"), r.FormValue("password"))
 	if err != nil {
 		msg := "Could not create account."
-		if err == store.ErrUserExists {
+		if errors.Is(err, domain.ErrUserExists) {
 			msg = "That username is taken."
 		} else {
 			msg = err.Error()
@@ -206,12 +227,12 @@ func (web *Web) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	web.renderDashboard(w, r, user, "")
 }
 
-func (web *Web) renderDashboard(w http.ResponseWriter, r *http.Request, user *store.User, newToken string) {
-	tokens, err := web.Store.ListAPITokens(r.Context(), user.ID)
+func (web *Web) renderDashboard(w http.ResponseWriter, r *http.Request, user *domain.User, newToken string) {
+	tokens, err := web.tokens.ListAPITokens(r.Context(), user.ID)
 	if err != nil && web.Log != nil {
 		web.Log.Error("list tokens", "err", err)
 	}
-	vaults, err := web.Store.ListVaults(r.Context(), user.ID)
+	vaults, err := web.vaults.ListVaults(r.Context(), user.ID)
 	if err != nil && web.Log != nil {
 		web.Log.Error("list vaults", "err", err)
 	}
@@ -226,7 +247,7 @@ func (web *Web) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	plaintext, err := web.Store.CreateAPIToken(r.Context(), user.ID, r.FormValue("name"))
+	plaintext, err := web.tokens.CreateAPIToken(r.Context(), user.ID, r.FormValue("name"))
 	if err != nil {
 		web.renderDashboard(w, r, user, "")
 		return
@@ -241,7 +262,7 @@ func (web *Web) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if id, err := strconv.ParseInt(r.FormValue("id"), 10, 64); err == nil {
-		_ = web.Store.DeleteAPIToken(r.Context(), user.ID, id)
+		_ = web.tokens.DeleteAPIToken(r.Context(), user.ID, id)
 	}
 	http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 }

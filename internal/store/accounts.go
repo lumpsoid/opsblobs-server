@@ -14,18 +14,6 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-var (
-	ErrUserExists   = errors.New("username already taken")
-	ErrNoUser       = errors.New("no such user")
-	ErrBadPassword  = errors.New("incorrect password")
-	ErrInvalidToken = errors.New("invalid or unknown token")
-)
-
-type User struct {
-	ID       int64
-	Username string
-}
-
 // ── Accounts ────────────────────────────────────────────────────────────────
 
 // CreateUser registers a new account with a bcrypt-hashed password.
@@ -123,14 +111,6 @@ func (s *Store) DeleteSession(ctx context.Context, raw string) error {
 }
 
 // ── API tokens ────────────────────────────────────────────────────────────────
-
-type APIToken struct {
-	ID         int64
-	Name       string
-	Prefix     string
-	CreatedAt  time.Time
-	LastUsedAt *time.Time
-}
 
 const tokenDisplayPrefix = "vsk_"
 

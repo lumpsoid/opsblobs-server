@@ -47,7 +47,9 @@ func newHarness(t *testing.T) *harness {
 		t.Fatalf("create token: %v", err)
 	}
 
-	api := &httpapi.API{Store: st, Cfg: cfg}
+	api := &httpapi.API{
+		Auth: st, Vaults: st, OpsR: st, OpsW: st, Blobs: st, Cfg: cfg,
+	}
 	mux := http.NewServeMux()
 	api.Register(mux)
 	srv := httptest.NewServer(mux)

@@ -11,13 +11,10 @@ import (
 	"regexp"
 )
 
-// ErrBlobNotFound is returned by ReadBlob when a hash is absent (→ HTTP 404).
-var ErrBlobNotFound = errors.New("blob not found")
-
-// ErrInvalidHash is returned for a blob key that isn't a plausible hex hash.
-// The server can't verify the *content* hashes to the key (bytes are encrypted,
-// D5), but it must still reject non-hex keys to keep filesystem paths safe.
-var ErrInvalidHash = errors.New("invalid blob hash")
+// ErrBlobNotFound (blob absent → HTTP 404) and ErrInvalidHash (non-hex key) are
+// defined in the domain package and re-exported by store.go. The server can't
+// verify the *content* hashes to the key (bytes are encrypted, D5), but it must
+// still reject non-hex keys to keep filesystem paths safe.
 
 // Blinded blob keys are HMAC-SHA256 hex (64 chars); accept 8..128 hex chars to
 // stay tolerant of future hash sizes while blocking path-traversal.

@@ -28,7 +28,9 @@ func newWebServer(t *testing.T, allowReg bool) (*httptest.Server, *store.Store, 
 	t.Cleanup(func() { _ = st.Close() })
 
 	cfg := &config.Config{SessionTTL: time.Hour, AllowRegistration: allowReg}
-	w, err := web.New(st, cfg, nil)
+	w, err := web.New(web.Deps{
+		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st,
+	}, cfg, nil)
 	if err != nil {
 		t.Fatalf("web.New: %v", err)
 	}
