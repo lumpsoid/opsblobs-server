@@ -293,6 +293,8 @@ path must not re-run the new-account length rule.
 
 ## F3 — Pull-window clamping inlined in the controller
 
+**Status: DONE** (see "Outcome" at the end of this finding).
+
 **Severity:** high. **Violates:** §2 ladder L1/L3, §3 (name every rule).
 
 ### Current state
@@ -361,6 +363,30 @@ The handler parses query strings (plumbing) then calls `ResolvePullWindow`
   `since`, `limit > Max`, normal) with plain ints, no HTTP.
 - `handlePullOps` contains no clamping `if`.
 - Changing the clamp rule touches only `internal/domain/pull.go`.
+
+### Outcome (applied)
+
+- New file `internal/domain/pull.go`: `PullBounds` (injected `Default`/`Max`),
+  `PullWindow` (a validated window with **unexported** `since`/`limit` fields and
+  `Since()`/`Limit()` accessors), and `ResolvePullWindow`. The default-when-
+  absent, floor-`since`-at-0, and clamp-to-`Max` rules now live in exactly one
+  place. Fields are unexported so no caller can construct an unclamped window
+  (global done-check #4).
+- `OpLogReader.PullOps` tightened from `(since int64, limit int)` to
+  `(w PullWindow)`; `store.PullOps` takes the `PullWindow` and only fetches
+  (`since, limit := w.Since(), w.Limit()`), no re-clamping. `store.go` gained a
+  `PullWindow` alias so the store's signature style stays consistent, and the
+  compile-time port assertion still proves `*Store` satisfies `OpLogReader`.
+- `handlePullOps` now parses the raw `since`/`limit` query strings (plumbing)
+  and calls `domain.ResolvePullWindow(..., domain.PullBounds{Default: …, Max: …})`
+  (decision), passing the window straight to the port. No clamping `if` remains
+  in the shell. Behaviour is preserved: an absent/unparseable/`≤0` limit still
+  falls back to `DefaultPullLimit`.
+- New `internal/domain/pull_test.go`: table-driven unit test over normal,
+  `limit=0`, negative `limit`, `limit > Max`, `limit == Max`, negative `since`,
+  and both-bad cases — plain ints, no HTTP. The existing httpapi pagination
+  tests continue to pass unchanged.
+- `go build ./...`, `go vet ./...`, and `go test ./...` all pass.
 
 ---
 

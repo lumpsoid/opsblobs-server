@@ -23,9 +23,11 @@ type VaultAccess interface {
 	EnsureVaultAccess(ctx context.Context, vaultID string, userID int64) error
 }
 
-// OpLogReader pulls server-sequenced ops from a vault's log.
+// OpLogReader pulls server-sequenced ops from a vault's log. The window is
+// already resolved (defaulted and clamped) by ResolvePullWindow at the seam, so
+// the reader never re-applies the bounds.
 type OpLogReader interface {
-	PullOps(ctx context.Context, vaultID string, since int64, limit int) (ops []StoredOp, nextCursor int64, hasMore bool, err error)
+	PullOps(ctx context.Context, vaultID string, w PullWindow) (ops []StoredOp, nextCursor int64, hasMore bool, err error)
 }
 
 // OpLogAppender appends ops to a vault's log, assigning monotonic seqs. Returns

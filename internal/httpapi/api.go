@@ -137,19 +137,15 @@ func (a *API) handlePullOps(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	since := parseInt(r.URL.Query().Get("since"), 0)
-	if since < 0 {
-		since = 0
-	}
-	limit := parseInt(r.URL.Query().Get("limit"), int64(a.Cfg.DefaultPullLimit))
-	if limit <= 0 {
-		limit = int64(a.Cfg.DefaultPullLimit)
-	}
-	if limit > int64(a.Cfg.MaxPullLimit) {
-		limit = int64(a.Cfg.MaxPullLimit)
-	}
+	// Parse the raw query values (plumbing); the decision of how to default and
+	// clamp them lives in the domain (contract §3).
+	window := domain.ResolvePullWindow(
+		parseInt(r.URL.Query().Get("since"), 0),
+		parseInt(r.URL.Query().Get("limit"), 0),
+		domain.PullBounds{Default: a.Cfg.DefaultPullLimit, Max: a.Cfg.MaxPullLimit},
+	)
 
-	ops, nextCursor, hasMore, err := a.OpsR.PullOps(r.Context(), av.vaultID, since, int(limit))
+	ops, nextCursor, hasMore, err := a.OpsR.PullOps(r.Context(), av.vaultID, window)
 	if err != nil {
 		a.internalError(w, "pull ops", err)
 		return

@@ -72,9 +72,11 @@ func (s *Store) ListVaults(ctx context.Context, userID int64) ([]VaultInfo, erro
 
 // ── Oplog ─────────────────────────────────────────────────────────────────────
 
-// PullOps returns ops with seq > since, ascending, up to limit. The batch is
-// atomic w.r.t. a single append transaction.
-func (s *Store) PullOps(ctx context.Context, vaultID string, since int64, limit int) (ops []StoredOp, nextCursor int64, hasMore bool, err error) {
+// PullOps returns ops with seq > w.Since(), ascending, up to w.Limit(). The
+// window arrives already defaulted and clamped (ResolvePullWindow), so this
+// method only fetches. The batch is atomic w.r.t. a single append transaction.
+func (s *Store) PullOps(ctx context.Context, vaultID string, w PullWindow) (ops []StoredOp, nextCursor int64, hasMore bool, err error) {
+	since, limit := w.Since(), w.Limit()
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT seq, device_id, ts, ciphertext, blob_refs
 		   FROM ops WHERE vault_id = ? AND seq > ?

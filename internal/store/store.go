@@ -33,6 +33,7 @@ type (
 	StoredOp    = domain.StoredOp
 	AppendInput = domain.AppendInput
 	Assigned    = domain.Assigned
+	PullWindow  = domain.PullWindow
 )
 
 var (
