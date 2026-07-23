@@ -27,3 +27,11 @@ func ParseBlobHash(raw string) (BlobHash, error) {
 
 // String returns the canonical hex key.
 func (h BlobHash) String() string { return h.v }
+
+// BlobInput is one blob in a batch upload: its already-parsed key plus the
+// (encrypted) bytes to store. Like BlobHash, the Hash is valid by construction,
+// so the store never re-checks the key syntax.
+type BlobInput struct {
+	Hash BlobHash
+	Data []byte
+}

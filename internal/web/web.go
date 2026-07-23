@@ -31,6 +31,7 @@ type Deps struct {
 	Tokens      domain.TokenAdmin
 	Vaults      domain.VaultLister
 	AdminVaults domain.AdminVaultLister
+	AdminDelete domain.AdminVaultDeleter
 }
 
 // Web holds the dependencies for the account UI.
@@ -44,6 +45,7 @@ type Web struct {
 	tokens      domain.TokenAdmin
 	vaults      domain.VaultLister
 	adminVaults domain.AdminVaultLister
+	adminDelete domain.AdminVaultDeleter
 
 	tpl map[string]*template.Template
 }
@@ -68,6 +70,7 @@ func New(deps Deps, cfg *config.Config, log *slog.Logger) (*Web, error) {
 		Cfg: cfg, Log: log, tpl: tpl,
 		accounts: deps.Accounts, auth: deps.Auth, sessions: deps.Sessions,
 		tokens: deps.Tokens, vaults: deps.Vaults, adminVaults: deps.AdminVaults,
+		adminDelete: deps.AdminDelete,
 	}, nil
 }
 
@@ -81,6 +84,7 @@ func (web *Web) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /logout", web.handleLogout)
 	mux.HandleFunc("GET /dashboard", web.handleDashboard)
 	mux.HandleFunc("GET /admin", web.handleAdmin)
+	mux.HandleFunc("POST /admin/vaults/delete", web.handleDeleteVault)
 	mux.HandleFunc("POST /tokens", web.handleCreateToken)
 	mux.HandleFunc("POST /tokens/delete", web.handleDeleteToken)
 }
@@ -266,6 +270,28 @@ func (web *Web) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		web.Log.Error("admin list vaults", "err", err)
 	}
 	web.render(w, "admin", view{Title: "Admin", User: user, AdminVaults: vaults})
+}
+
+// handleDeleteVault erases a vault and all its server-side data. It is gated the
+// same way as the admin panel: a non-admin (or logged-out) request gets the same
+// 404 that hides the panel's existence, never a redirect that would confirm it.
+func (web *Web) handleDeleteVault(w http.ResponseWriter, r *http.Request) {
+	user := web.currentUser(r)
+	if user == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !user.IsAdmin {
+		http.NotFound(w, r)
+		return
+	}
+	vaultID := r.FormValue("vault_id")
+	if vaultID != "" {
+		if err := web.adminDelete.DeleteVault(r.Context(), vaultID); err != nil && web.Log != nil {
+			web.Log.Error("admin delete vault", "vault", vaultID, "err", err)
+		}
+	}
+	http.Redirect(w, r, "/admin", http.StatusSeeOther)
 }
 
 func (web *Web) renderDashboard(w http.ResponseWriter, r *http.Request, user *domain.User, newToken string) {

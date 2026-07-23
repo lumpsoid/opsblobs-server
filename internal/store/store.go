@@ -59,7 +59,21 @@ type Store struct {
 	// writeMu serialises write transactions so a single-node deployment never
 	// hits SQLITE_BUSY; WAL still lets reads run concurrently.
 	writeMu sync.Mutex
+
+	// lastUsedMu guards lastUsedAt, an in-memory throttle for the token
+	// "last used" stamp. Without it every authenticated request — including
+	// each blob PUT in an 8k-blob first sync — would take writeMu to UPDATE the
+	// row, serialising the hot path against the blob writes themselves. We stamp
+	// at most once per tokenLastUsedInterval per token instead (see AuthenticateToken).
+	lastUsedMu sync.Mutex
+	lastUsedAt map[int64]int64 // tokenID → last-stamped epoch ms
 }
+
+// tokenLastUsedInterval bounds how often a token's last_used_at is written: at
+// most once per interval per token, collapsing a burst of requests to a single
+// UPDATE. The stamp is a coarse "recently active" indicator, so minute-level
+// granularity is ample.
+const tokenLastUsedInterval = 60_000 // ms
 
 // Open initialises the SQLite database (creating it if needed), runs the
 // schema, and prepares the blob directory.
@@ -93,7 +107,7 @@ func Open(dbPath, blobDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("create blob dir: %w", err)
 	}
-	return &Store{db: db, blobDir: blobDir}, nil
+	return &Store{db: db, blobDir: blobDir, lastUsedAt: make(map[int64]int64)}, nil
 }
 
 // Compile-time proof that Store implements every domain port. The shells depend
@@ -112,6 +126,7 @@ var (
 	_ domain.TokenAdmin            = (*Store)(nil)
 	_ domain.VaultLister           = (*Store)(nil)
 	_ domain.AdminVaultLister      = (*Store)(nil)
+	_ domain.AdminVaultDeleter     = (*Store)(nil)
 )
 
 // migrate applies additive column changes to databases created before the

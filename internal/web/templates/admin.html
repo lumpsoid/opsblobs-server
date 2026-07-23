@@ -8,7 +8,7 @@ are not recorded.</p>
 
 {{if .AdminVaults}}
 <table>
-  <tr><th>Vault ID</th><th>Owner</th><th>Ops (head seq)</th><th>Blobs</th><th>Blob size</th><th>Last activity</th></tr>
+  <tr><th>Vault ID</th><th>Owner</th><th>Ops (head seq)</th><th>Blobs</th><th>Blob size</th><th>Last activity</th><th></th></tr>
   {{range .AdminVaults}}
   <tr>
     <td><code>{{.VaultID}}</code></td>
@@ -17,6 +17,13 @@ are not recorded.</p>
     <td>{{.BlobCount}}</td>
     <td class="muted">{{fmtBytes .BlobBytes}}</td>
     <td class="muted">{{if .LastActivity}}{{fmtTime .LastActivity}}{{else}}never{{end}}</td>
+    <td>
+      <form method="post" action="/admin/vaults/delete"
+            onsubmit="return confirm('Permanently delete vault {{.VaultID}} and all its data? This cannot be undone.')">
+        <input type="hidden" name="vault_id" value="{{.VaultID}}">
+        <button class="danger" type="submit">Delete</button>
+      </form>
+    </td>
   </tr>
   {{end}}
 </table>

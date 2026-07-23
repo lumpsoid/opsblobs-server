@@ -18,61 +18,121 @@ import (
 // HTTP seam), so these methods never re-check the key syntax — they trust the
 // type (parse, don't validate).
 
-// blobPath fans a blob out under a per-vault, hash-sharded directory. The vault
-// segment is the hex SHA-256 of the (opaque, client-controlled) vaultId so the
-// path can never escape the blob root.
-func (s *Store) blobPath(vaultID string, hash domain.BlobHash) string {
+// vaultBlobDir is the root directory holding every blob for a vault. The segment
+// is the hex SHA-256 of the (opaque, client-controlled) vaultId so the path can
+// never escape the blob root.
+func (s *Store) vaultBlobDir(vaultID string) string {
 	sum := sha256.Sum256([]byte(vaultID))
-	vdir := hex.EncodeToString(sum[:])
-	h := hash.String()
-	return filepath.Join(s.blobDir, vdir, h[0:2], h[2:4], h)
+	return filepath.Join(s.blobDir, hex.EncodeToString(sum[:]))
 }
 
-// WriteBlob stores blob bytes idempotently by hash (spec §5.2). Returns created
-// = true on first write, false if it already existed.
-func (s *Store) WriteBlob(ctx context.Context, vaultID string, hash domain.BlobHash, data []byte) (created bool, err error) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+// blobPath fans a blob out under the vault's hash-sharded directory.
+func (s *Store) blobPath(vaultID string, hash domain.BlobHash) string {
+	h := hash.String()
+	return filepath.Join(s.vaultBlobDir(vaultID), h[0:2], h[2:4], h)
+}
 
-	key := hash.String()
-	var one int
-	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM blobs WHERE vault_id = ? AND hash = ?`, vaultID, key).Scan(&one)
-	if err == nil {
-		return false, nil // already present
+// writeBlobFile lands the bytes at path via a temp file + atomic rename. It
+// takes no lock: a blob path is content-addressed, so two goroutines racing to
+// write the same hash write byte-identical bytes, and the rename is atomic —
+// the file is always either absent or a complete, correct copy. Keeping this
+// (the slow filesystem-metadata work) off the global writeMu is what lets a
+// client's concurrent uploads actually overlap on the server (see WriteBlob).
+func (s *Store) writeBlobFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return false, err // a real DB error
-	}
-
-	path := s.blobPath(vaultID, hash)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return false, err
-	}
-	// Write to a temp file then rename for atomicity.
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
-		return false, err
+		return err
 	}
 	tmpName := tmp.Name()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return false, err
+		return err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return false, err
+		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// WriteBlob stores blob bytes idempotently by hash (spec §5.2). Returns created
+// = true on first write, false if it already existed.
+//
+// The bytes are written to disk first (unlocked, content-addressed and atomic),
+// and only the metadata INSERT is serialised on writeMu. This keeps the lock
+// held for a single fast statement instead of a whole file write, so a client's
+// concurrent PUTs overlap their disk I/O rather than queueing behind one lock.
+// We always write the file — even for an already-recorded blob — which self-heals
+// a metadata row whose bytes went missing; the pre-check is skipped since callers
+// use blobs:check first, so a hot-path WriteBlob is virtually always a new blob.
+func (s *Store) WriteBlob(ctx context.Context, vaultID string, hash domain.BlobHash, data []byte) (created bool, err error) {
+	if err := s.writeBlobFile(s.blobPath(vaultID, hash), data); err != nil {
 		return false, err
 	}
-	if _, err := s.db.ExecContext(ctx,
+	s.writeMu.Lock()
+	res, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO blobs(vault_id, hash, size, created_at) VALUES(?,?,?,?)`,
-		vaultID, key, len(data), nowMS()); err != nil {
+		vaultID, hash.String(), len(data), nowMS())
+	s.writeMu.Unlock()
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	// A first insert affects one row; an already-present blob is ignored (0 rows).
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// WriteBlobs stores a batch of blobs in one shot, backing the blobs:batch
+// endpoint (spec §5.5). It writes every blob's bytes to disk first (unlocked,
+// as in WriteBlob), then records all metadata under a single write transaction —
+// so a batch of N blobs costs one lock acquisition and one commit instead of N.
+// The returned slice is parallel to blobs: created[i] is true iff blobs[i] was a
+// first write. On any error the already-written files remain (harmless orphans,
+// content-addressed) and the metadata is rolled back, so the whole batch can be
+// safely retried (idempotent by hash).
+func (s *Store) WriteBlobs(ctx context.Context, vaultID string, blobs []domain.BlobInput) ([]bool, error) {
+	for i := range blobs {
+		if err := s.writeBlobFile(s.blobPath(vaultID, blobs[i].Hash), blobs[i].Data); err != nil {
+			return nil, err
+		}
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT OR IGNORE INTO blobs(vault_id, hash, size, created_at) VALUES(?,?,?,?)`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	now := nowMS()
+	created := make([]bool, len(blobs))
+	for i := range blobs {
+		res, err := stmt.ExecContext(ctx, vaultID, blobs[i].Hash.String(), len(blobs[i].Data), now)
+		if err != nil {
+			return nil, err
+		}
+		n, _ := res.RowsAffected()
+		created[i] = n > 0
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return created, nil
 }
 
 // ReadBlob returns a blob's bytes, or ErrBlobNotFound.

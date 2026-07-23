@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
+	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 	"github.com/lumpsoid/obsidian-sync-server/internal/store"
 	"github.com/lumpsoid/obsidian-sync-server/internal/web"
 )
@@ -30,7 +31,8 @@ func newWebServer(t *testing.T, allowReg bool) (*httptest.Server, *store.Store, 
 
 	cfg := &config.Config{SessionTTL: time.Hour, AllowRegistration: allowReg}
 	w, err := web.New(web.Deps{
-		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st, AdminVaults: st,
+		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st,
+		AdminVaults: st, AdminDelete: st,
 	}, cfg, nil)
 	if err != nil {
 		t.Fatalf("web.New: %v", err)
@@ -171,6 +173,59 @@ func TestAdminPanelGating(t *testing.T) {
 	// The admin nav link now appears in the layout for an admin.
 	if !strings.Contains(html, `href="/admin"`) {
 		t.Fatalf("admin nav link missing for admin user")
+	}
+}
+
+func TestAdminDeleteVault(t *testing.T) {
+	srv, st, c := newWebServer(t, true)
+	ctx := context.Background()
+
+	// Register alice and give her a vault with one op and one blob.
+	postForm(t, c, srv.URL+"/register", url.Values{"username": {"alice"}, "password": {"supersecret"}}).Body.Close()
+	if err := st.ClaimVault(ctx, "vault-abc", 1); err != nil {
+		t.Fatalf("claim vault: %v", err)
+	}
+	hash, err := domain.ParseBlobHash("deadbeef")
+	if err != nil {
+		t.Fatalf("parse hash: %v", err)
+	}
+	if _, err := st.WriteBlob(ctx, "vault-abc", hash, []byte("ciphertext")); err != nil {
+		t.Fatalf("write blob: %v", err)
+	}
+	if _, _, err := st.AppendOps(ctx, "vault-abc", []store.AppendInput{
+		{ClientOpID: "op1", Ciphertext: "ZW5j", BlobRefs: []string{"deadbeef"}},
+	}); err != nil {
+		t.Fatalf("append op: %v", err)
+	}
+
+	// A non-admin delete is refused with the same 404 that hides the panel, and
+	// the vault survives.
+	resp := postForm(t, c, srv.URL+"/admin/vaults/delete", url.Values{"vault_id": {"vault-abc"}})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("non-admin delete: got %d, want 404", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if vs, _ := st.ListAllVaults(ctx); len(vs) != 1 {
+		t.Fatalf("vault deleted by non-admin: %d vaults remain", len(vs))
+	}
+
+	// Promote alice, then delete the vault for real.
+	if err := st.PromoteToAdmin(ctx, "alice"); err != nil {
+		t.Fatalf("promote: %v", err)
+	}
+	resp = postForm(t, c, srv.URL+"/admin/vaults/delete", url.Values{"vault_id": {"vault-abc"}})
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/admin" {
+		t.Fatalf("admin delete: got %d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	resp.Body.Close()
+
+	// The vault row (and, by cascade, its ops/blob metadata) is gone...
+	if vs, _ := st.ListAllVaults(ctx); len(vs) != 0 {
+		t.Fatalf("vault not deleted: %d vaults remain", len(vs))
+	}
+	// ...and so are the on-disk blob bytes.
+	if _, err := st.ReadBlob(ctx, "vault-abc", hash); !errors.Is(err, store.ErrBlobNotFound) {
+		t.Fatalf("blob bytes not removed: err=%v", err)
 	}
 }
 

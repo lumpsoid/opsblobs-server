@@ -27,6 +27,13 @@ type Config struct {
 	MaxRequestBodySize int64
 	// MaxOpsPerPost caps how many ops one POST /ops may append (spec §9.6).
 	MaxOpsPerPost int
+	// MaxBlobsPerBatch caps how many blobs one POST /blobs:batch may carry, and
+	// MaxBlobBatchSize caps that request's total (base64-encoded JSON) body in
+	// bytes. The batch endpoint collapses a first sync's thousands of one-blob
+	// round-trips into a handful of requests (spec §5.5); large blobs still go
+	// individually via PUT and each blob remains bounded by MaxBlobSize.
+	MaxBlobsPerBatch int
+	MaxBlobBatchSize int64
 	// DefaultPullLimit / MaxPullLimit bound GET /ops?limit= (spec §4.1).
 	DefaultPullLimit int
 	MaxPullLimit     int
@@ -49,6 +56,8 @@ func Load() (*Config, error) {
 		MaxBlobSize:        envInt64("SYNC_MAX_BLOB_SIZE", 100*1024*1024),
 		MaxRequestBodySize: envInt64("SYNC_MAX_REQUEST_BODY_SIZE", 8*1024*1024),
 		MaxOpsPerPost:      int(envInt64("SYNC_MAX_OPS_PER_POST", 1000)),
+		MaxBlobsPerBatch:   int(envInt64("SYNC_MAX_BLOBS_PER_BATCH", 256)),
+		MaxBlobBatchSize:   envInt64("SYNC_MAX_BLOB_BATCH_SIZE", 32*1024*1024),
 		DefaultPullLimit:   int(envInt64("SYNC_DEFAULT_PULL_LIMIT", 500)),
 		MaxPullLimit:       int(envInt64("SYNC_MAX_PULL_LIMIT", 2000)),
 		SessionTTL:         time.Duration(envInt64("SYNC_SESSION_TTL_HOURS", 720)) * time.Hour,
@@ -66,6 +75,12 @@ func Load() (*Config, error) {
 	}
 	if c.MaxOpsPerPost <= 0 {
 		return nil, fmt.Errorf("SYNC_MAX_OPS_PER_POST must be positive")
+	}
+	if c.MaxBlobsPerBatch <= 0 {
+		return nil, fmt.Errorf("SYNC_MAX_BLOBS_PER_BATCH must be positive")
+	}
+	if c.MaxBlobBatchSize <= 0 {
+		return nil, fmt.Errorf("SYNC_MAX_BLOB_BATCH_SIZE must be positive")
 	}
 	if c.DefaultPullLimit <= 0 || c.MaxPullLimit < c.DefaultPullLimit {
 		return nil, fmt.Errorf("invalid pull-limit configuration")

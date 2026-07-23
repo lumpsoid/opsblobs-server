@@ -200,11 +200,28 @@ func (s *Store) AuthenticateToken(ctx context.Context, plaintext string) (*User,
 	if err != nil {
 		return nil, err
 	}
-	// Best-effort last-used stamp; ignore contention.
-	s.writeMu.Lock()
-	_, _ = s.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, nowMS(), tokenID)
-	s.writeMu.Unlock()
+	// Best-effort last-used stamp, throttled to at most once per token per
+	// tokenLastUsedInterval so a burst of authenticated requests (e.g. a first
+	// sync's thousands of blob PUTs) doesn't hammer writeMu. Contention is ignored.
+	if now := nowMS(); s.claimLastUsedStamp(tokenID, now) {
+		s.writeMu.Lock()
+		_, _ = s.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, now, tokenID)
+		s.writeMu.Unlock()
+	}
 	return &u, nil
+}
+
+// claimLastUsedStamp reports whether tokenID is due for a last_used_at write at
+// now, recording the stamp if so. It returns false (skip the write) while a
+// previous stamp is still within tokenLastUsedInterval.
+func (s *Store) claimLastUsedStamp(tokenID, now int64) bool {
+	s.lastUsedMu.Lock()
+	defer s.lastUsedMu.Unlock()
+	if now-s.lastUsedAt[tokenID] < tokenLastUsedInterval {
+		return false
+	}
+	s.lastUsedAt[tokenID] = now
+	return true
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

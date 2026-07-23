@@ -40,7 +40,8 @@ func New(cfg *config.Config, log *slog.Logger) (http.Handler, io.Closer, error) 
 // open it themselves and still get the identical routing.
 func Handler(st *store.Store, cfg *config.Config, log *slog.Logger) (http.Handler, error) {
 	webUI, err := web.New(web.Deps{
-		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st, AdminVaults: st,
+		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st,
+		AdminVaults: st, AdminDelete: st,
 	}, cfg, log)
 	if err != nil {
 		return nil, fmt.Errorf("init web ui: %w", err)

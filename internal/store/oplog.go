@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 )
 
@@ -38,6 +39,27 @@ func (s *Store) ClaimVault(ctx context.Context, vaultID string, userID int64) er
 		 VALUES(?,?,0,?)
 		 ON CONFLICT(vault_id) DO NOTHING`, vaultID, userID, nowMS())
 	return err
+}
+
+// DeleteVault erases a vault and everything under it: the on-disk blob bytes
+// plus the vault row, whose ON DELETE CASCADE removes the vault's ops and blob
+// metadata (spec §9.2). Bytes are removed first — os.RemoveAll is a no-op if the
+// directory never existed — so a mid-way failure leaves the authoritative vault
+// row intact rather than pointing at missing bytes. It is idempotent: deleting a
+// vault that no longer exists is a successful no-op.
+//
+// This is an admin destructive action; the caller (the /admin panel) gates it.
+func (s *Store) DeleteVault(ctx context.Context, vaultID string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if err := os.RemoveAll(s.vaultBlobDir(vaultID)); err != nil {
+		return fmt.Errorf("remove vault blobs: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM vaults WHERE vault_id = ?`, vaultID); err != nil {
+		return fmt.Errorf("delete vault row: %w", err)
+	}
+	return nil
 }
 
 // ListVaults returns the vaults owned by a user with basic usage stats.

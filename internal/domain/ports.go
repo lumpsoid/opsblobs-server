@@ -57,6 +57,9 @@ type OpLogAppender interface {
 // so the implementation never re-checks the key syntax.
 type BlobStore interface {
 	WriteBlob(ctx context.Context, vaultID string, hash BlobHash, data []byte) (created bool, err error)
+	// WriteBlobs stores a batch of blobs in one write transaction; created[i]
+	// reports whether blobs[i] was a first write (parallel to the input slice).
+	WriteBlobs(ctx context.Context, vaultID string, blobs []BlobInput) (created []bool, err error)
 	ReadBlob(ctx context.Context, vaultID string, hash BlobHash) ([]byte, error)
 	CheckBlobs(ctx context.Context, vaultID string, hashes []BlobHash) (missing []BlobHash, err error)
 }
@@ -103,4 +106,11 @@ type VaultLister interface {
 // stats, for the admin panel. The web shell gates this behind an admin check.
 type AdminVaultLister interface {
 	ListAllVaults(ctx context.Context) ([]AdminVaultInfo, error)
+}
+
+// AdminVaultDeleter erases a vault and all its data (ops, blobs, metadata) from
+// the server. It is a destructive admin action; the web shell gates it behind an
+// admin check. Deleting a vault that no longer exists is a no-op.
+type AdminVaultDeleter interface {
+	DeleteVault(ctx context.Context, vaultID string) error
 }

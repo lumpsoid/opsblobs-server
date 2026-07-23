@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -57,6 +58,7 @@ func newHarness(t *testing.T) *harness {
 
 	cfg := &config.Config{
 		MaxBlobSize: 1024, MaxRequestBodySize: 1 << 20, MaxOpsPerPost: 3,
+		MaxBlobsPerBatch: 3, MaxBlobBatchSize: 1 << 20,
 		DefaultPullLimit: 2, MaxPullLimit: 10,
 	}
 	u := mkUser(t, st, "alice", "password123")
@@ -298,6 +300,101 @@ func TestBlobLifecycleAndDedup(t *testing.T) {
 	get.Body.Close()
 	if get.StatusCode != http.StatusNotFound {
 		t.Fatalf("get B: want 404, got %d", get.StatusCode)
+	}
+}
+
+const hashC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+func batchPath() string { return "/v1/vaults/" + vault + "/blobs:batch" }
+
+// b64 is the wire encoding the batch endpoint expects for blob bytes.
+func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+func TestBatchBlobUpload(t *testing.T) {
+	h := newHarness(t)
+
+	// Batch-upload A and B in one request.
+	resp := h.jsonReq("POST", batchPath(), map[string]any{
+		"blobs": []map[string]any{
+			{"hash": hashA, "data": b64("alpha")},
+			{"hash": hashB, "data": b64("bravo")},
+		},
+	})
+	res := decode[struct {
+		Count int `json:"count"`
+	}](t, resp)
+	if resp.StatusCode != http.StatusOK || res.Count != 2 {
+		t.Fatalf("batch: status %d count %d", resp.StatusCode, res.Count)
+	}
+
+	// blobs:check now reports both present (nothing missing).
+	chk := decode[struct {
+		Missing []string `json:"missing"`
+	}](t, h.jsonReq("POST", "/v1/vaults/"+vault+"/blobs:check",
+		map[string]any{"hashes": []string{hashA, hashB}}))
+	if len(chk.Missing) != 0 {
+		t.Fatalf("check after batch: want none missing, got %v", chk.Missing)
+	}
+
+	// Bytes are retrievable via the ordinary GET.
+	get := h.do("GET", blobPath(hashB), nil, h.token)
+	body, _ := io.ReadAll(get.Body)
+	get.Body.Close()
+	if get.StatusCode != 200 || string(body) != "bravo" {
+		t.Fatalf("get B: %d %q", get.StatusCode, body)
+	}
+
+	// Re-batching the same blobs is idempotent (still 200).
+	resp = h.jsonReq("POST", batchPath(), map[string]any{
+		"blobs": []map[string]any{{"hash": hashA, "data": b64("alpha")}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-batch: want 200, got %d", resp.StatusCode)
+	}
+}
+
+func TestBatchBlobLimits(t *testing.T) {
+	h := newHarness(t)
+
+	// Empty batch is a no-op 200.
+	resp := h.jsonReq("POST", batchPath(), map[string]any{"blobs": []map[string]any{}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("empty batch: want 200, got %d", resp.StatusCode)
+	}
+
+	// More than MaxBlobsPerBatch (3) → 413.
+	resp = h.jsonReq("POST", batchPath(), map[string]any{
+		"blobs": []map[string]any{
+			{"hash": hashA, "data": b64("a")},
+			{"hash": hashB, "data": b64("b")},
+			{"hash": hashC, "data": b64("c")},
+			{"hash": "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "data": b64("d")},
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized count: want 413, got %d", resp.StatusCode)
+	}
+
+	// A single blob over MaxBlobSize (1024) → 413.
+	big := make([]byte, 1025)
+	resp = h.jsonReq("POST", batchPath(), map[string]any{
+		"blobs": []map[string]any{{"hash": hashA, "data": base64.StdEncoding.EncodeToString(big)}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized blob: want 413, got %d", resp.StatusCode)
+	}
+
+	// A malformed hash → 400.
+	resp = h.jsonReq("POST", batchPath(), map[string]any{
+		"blobs": []map[string]any{{"hash": "not-hex!", "data": b64("x")}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad hash: want 400, got %d", resp.StatusCode)
 	}
 }
 
