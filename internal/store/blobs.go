@@ -3,11 +3,11 @@ package store
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 )
@@ -144,18 +144,60 @@ func (s *Store) ReadBlob(ctx context.Context, vaultID string, hash domain.BlobHa
 	return data, err
 }
 
-// CheckBlobs returns the subset of hashes the vault does not yet have (spec §5.1).
+// checkBlobsChunk bounds how many hashes go into a single `hash IN (...)` query.
+// A first sync checks thousands of hashes at once; batching them into chunked IN
+// clauses turns thousands of round trips into a handful (see CheckBlobs), while
+// staying well under SQLite's default 999-variable limit (one slot is the vaultID).
+const checkBlobsChunk = 500
+
+// CheckBlobs returns the subset of hashes the vault does not yet have (spec §5.1),
+// in input order. It resolves each chunk of up to checkBlobsChunk hashes with a
+// single `hash IN (...)` query: it selects the hashes the vault *does* have, then
+// reports everything else as missing — collapsing the first-sync N+1 into ceil(N/500)
+// queries. Duplicate input hashes are reported once per occurrence (present ones are
+// dropped, absent ones each pass through), matching the prior per-hash behaviour.
 func (s *Store) CheckBlobs(ctx context.Context, vaultID string, hashes []domain.BlobHash) ([]domain.BlobHash, error) {
 	missing := make([]domain.BlobHash, 0)
-	for _, h := range hashes {
-		var one int
-		err := s.db.QueryRowContext(ctx, `SELECT 1 FROM blobs WHERE vault_id = ? AND hash = ?`, vaultID, h.String()).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
-			missing = append(missing, h)
-			continue
+	for start := 0; start < len(hashes); start += checkBlobsChunk {
+		end := min(start+checkBlobsChunk, len(hashes))
+		chunk := hashes[start:end]
+
+		// args: vaultID followed by each hash; placeholders: one ? per hash.
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, vaultID)
+		var ph strings.Builder
+		for i, h := range chunk {
+			if i > 0 {
+				ph.WriteByte(',')
+			}
+			ph.WriteByte('?')
+			args = append(args, h.String())
 		}
+
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT hash FROM blobs WHERE vault_id = ? AND hash IN (`+ph.String()+`)`, args...)
 		if err != nil {
 			return nil, err
+		}
+		present := make(map[string]struct{}, len(chunk))
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			present[h] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+
+		for _, h := range chunk {
+			if _, ok := present[h.String()]; !ok {
+				missing = append(missing, h)
+			}
 		}
 	}
 	return missing, nil
