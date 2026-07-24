@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -248,18 +249,22 @@ func (s *Store) OpenBlob(ctx context.Context, vaultID string, hash domain.BlobHa
 
 // checkBlobsChunk bounds how many hashes go into a single `hash IN (...)` query.
 // A first sync checks thousands of hashes at once; batching them into chunked IN
-// clauses turns thousands of round trips into a handful (see CheckBlobs), while
+// clauses turns thousands of round trips into a handful (see presentBlobs), while
 // staying well under SQLite's default 999-variable limit (one slot is the vaultID).
 const checkBlobsChunk = 500
 
-// CheckBlobs returns the subset of hashes the vault does not yet have (spec §5.1),
-// in input order. It resolves each chunk of up to checkBlobsChunk hashes with a
-// single `hash IN (...)` query: it selects the hashes the vault *does* have, then
-// reports everything else as missing — collapsing the first-sync N+1 into ceil(N/500)
-// queries. Duplicate input hashes are reported once per occurrence (present ones are
-// dropped, absent ones each pass through), matching the prior per-hash behaviour.
-func (s *Store) CheckBlobs(ctx context.Context, vaultID string, hashes []domain.BlobHash) ([]domain.BlobHash, error) {
-	missing := make([]domain.BlobHash, 0)
+// queryer is the read subset shared by *sql.DB and *sql.Tx, so presentBlobs can
+// run either against the store directly (CheckBlobs) or inside an open append
+// transaction (AppendOps' blob-ref validation).
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// presentBlobs returns which of hashes the vault already has, resolved in chunks
+// of checkBlobsChunk via `hash IN (...)`. This is the shared primitive that keeps
+// both blobs:check and op append off the per-hash N+1: ceil(N/500) queries, not N.
+func presentBlobs(ctx context.Context, q queryer, vaultID string, hashes []string) (map[string]struct{}, error) {
+	present := make(map[string]struct{}, len(hashes))
 	for start := 0; start < len(hashes); start += checkBlobsChunk {
 		end := min(start+checkBlobsChunk, len(hashes))
 		chunk := hashes[start:end]
@@ -273,15 +278,14 @@ func (s *Store) CheckBlobs(ctx context.Context, vaultID string, hashes []domain.
 				ph.WriteByte(',')
 			}
 			ph.WriteByte('?')
-			args = append(args, h.String())
+			args = append(args, h)
 		}
 
-		rows, err := s.db.QueryContext(ctx,
+		rows, err := q.QueryContext(ctx,
 			`SELECT hash FROM blobs WHERE vault_id = ? AND hash IN (`+ph.String()+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
-		present := make(map[string]struct{}, len(chunk))
 		for rows.Next() {
 			var h string
 			if err := rows.Scan(&h); err != nil {
@@ -295,11 +299,29 @@ func (s *Store) CheckBlobs(ctx context.Context, vaultID string, hashes []domain.
 			return nil, err
 		}
 		rows.Close()
+	}
+	return present, nil
+}
 
-		for _, h := range chunk {
-			if _, ok := present[h.String()]; !ok {
-				missing = append(missing, h)
-			}
+// CheckBlobs returns the subset of hashes the vault does not yet have (spec §5.1),
+// in input order. It resolves the whole set with one chunked presence query, then
+// reports every hash not returned as missing — collapsing the first-sync N+1 into
+// ceil(N/500) queries. Duplicate input hashes are reported once per occurrence
+// (present ones are dropped, absent ones each pass through), matching the prior
+// per-hash behaviour.
+func (s *Store) CheckBlobs(ctx context.Context, vaultID string, hashes []domain.BlobHash) ([]domain.BlobHash, error) {
+	keys := make([]string, len(hashes))
+	for i, h := range hashes {
+		keys[i] = h.String()
+	}
+	present, err := presentBlobs(ctx, s.db, vaultID, keys)
+	if err != nil {
+		return nil, err
+	}
+	missing := make([]domain.BlobHash, 0)
+	for i, h := range hashes {
+		if _, ok := present[keys[i]]; !ok {
+			missing = append(missing, h)
 		}
 	}
 	return missing, nil
