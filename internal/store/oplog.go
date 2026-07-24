@@ -161,6 +161,39 @@ func (s *Store) PullOps(ctx context.Context, vaultID string, w PullWindow) (ops 
 	return ops, nextCursor, hasMore, nil
 }
 
+// firstMissingBlobRef reports the first blob ref among the fresh ops (scanning
+// ops in input order, refs within an op in order) that the vault does not have,
+// or "" if all refs are present. It resolves the whole batch's distinct refs with
+// one chunked presence query (presentBlobs) rather than a SELECT per ref, while
+// still reporting exactly the ref the old per-ref loop would have flagged first.
+func firstMissingBlobRef(ctx context.Context, q queryer, vaultID string, ops []AppendInput, freshIdx []int) (string, error) {
+	distinct := make(map[string]struct{})
+	for _, i := range freshIdx {
+		for _, ref := range ops[i].BlobRefs {
+			distinct[ref] = struct{}{}
+		}
+	}
+	if len(distinct) == 0 {
+		return "", nil
+	}
+	refs := make([]string, 0, len(distinct))
+	for ref := range distinct {
+		refs = append(refs, ref)
+	}
+	present, err := presentBlobs(ctx, q, vaultID, refs)
+	if err != nil {
+		return "", err
+	}
+	for _, i := range freshIdx {
+		for _, ref := range ops[i].BlobRefs {
+			if _, ok := present[ref]; !ok {
+				return ref, nil
+			}
+		}
+	}
+	return "", nil
+}
+
 // AppendOps atomically appends ops to a vault's log, assigning monotonic seqs.
 // Idempotent by clientOpId: re-posting an existing clientOpId returns its prior
 // seq without appending. If any (new) op references a blob not in the store, the
@@ -186,33 +219,38 @@ func (s *Store) AppendOps(ctx context.Context, vaultID string, ops []AppendInput
 		return nil, 0, err
 	}
 
-	assigned := make([]Assigned, 0, len(ops))
-	for _, op := range ops {
-		// Idempotent replay?
+	assigned := make([]Assigned, len(ops))
+	// Classify each op: an idempotent replay keeps its prior seq; a fresh op is
+	// queued for insertion. freshIdx holds the input indices of the fresh ops, so
+	// seq assignment and the assigned slice stay in input order.
+	freshIdx := make([]int, 0, len(ops))
+	for i, op := range ops {
 		var prior int64
 		err := tx.QueryRowContext(ctx,
 			`SELECT seq FROM ops WHERE vault_id = ? AND client_op_id = ?`,
 			vaultID, op.ClientOpID).Scan(&prior)
 		if err == nil {
-			assigned = append(assigned, Assigned{ClientOpID: op.ClientOpID, Seq: prior})
+			assigned[i] = Assigned{ClientOpID: op.ClientOpID, Seq: prior}
 			continue
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return nil, 0, err
 		}
+		freshIdx = append(freshIdx, i)
+	}
 
-		// All referenced blobs must already be uploaded (spec §4.2).
-		for _, ref := range op.BlobRefs {
-			var one int
-			e := tx.QueryRowContext(ctx, `SELECT 1 FROM blobs WHERE vault_id = ? AND hash = ?`, vaultID, ref).Scan(&one)
-			if errors.Is(e, sql.ErrNoRows) {
-				return nil, 0, fmt.Errorf("%w: %s", ErrMissingBlob, ref)
-			}
-			if e != nil {
-				return nil, 0, e
-			}
-		}
+	// All referenced blobs must already be uploaded (spec §4.2). Validate every
+	// fresh op's refs with one chunked presence query for the whole batch instead
+	// of a query per ref, then report the first missing ref in input order (refs
+	// within an op in order) — the same ref the old per-ref loop would have flagged.
+	if ref, err := firstMissingBlobRef(ctx, tx, vaultID, ops, freshIdx); err != nil {
+		return nil, 0, err
+	} else if ref != "" {
+		return nil, 0, fmt.Errorf("%w: %s", ErrMissingBlob, ref)
+	}
 
+	for _, i := range freshIdx {
+		op := ops[i]
 		refs := op.BlobRefs
 		if refs == nil {
 			refs = []string{}
@@ -228,7 +266,7 @@ func (s *Store) AppendOps(ctx context.Context, vaultID string, ops []AppendInput
 			vaultID, head, op.ClientOpID, op.DeviceID, nowMS(), op.Ciphertext, string(refsJSON)); err != nil {
 			return nil, 0, err
 		}
-		assigned = append(assigned, Assigned{ClientOpID: op.ClientOpID, Seq: head})
+		assigned[i] = Assigned{ClientOpID: op.ClientOpID, Seq: head}
 	}
 
 	if _, err := tx.ExecContext(ctx, `UPDATE vaults SET head_seq = ? WHERE vault_id = ?`, head, vaultID); err != nil {

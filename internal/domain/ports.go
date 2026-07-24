@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"io"
 	"time"
 )
 
@@ -56,11 +57,15 @@ type OpLogAppender interface {
 // already-parsed BlobHash (validity guaranteed by ParseBlobHash at the seam),
 // so the implementation never re-checks the key syntax.
 type BlobStore interface {
-	WriteBlob(ctx context.Context, vaultID string, hash BlobHash, data []byte) (created bool, err error)
 	// WriteBlobs stores a batch of blobs in one write transaction; created[i]
 	// reports whether blobs[i] was a first write (parallel to the input slice).
 	WriteBlobs(ctx context.Context, vaultID string, blobs []BlobInput) (created []bool, err error)
-	ReadBlob(ctx context.Context, vaultID string, hash BlobHash) ([]byte, error)
+	// WriteBlobFrom streams one blob's bytes from r (a single PUT body) to disk,
+	// keeping a large blob off the heap. created reports a first write.
+	WriteBlobFrom(ctx context.Context, vaultID string, hash BlobHash, r io.Reader) (created bool, err error)
+	// OpenBlob opens a blob for streaming to the client, returning the reader and
+	// its byte size, or ErrBlobNotFound. The caller must Close the reader.
+	OpenBlob(ctx context.Context, vaultID string, hash BlobHash) (rc io.ReadCloser, size int64, err error)
 	CheckBlobs(ctx context.Context, vaultID string, hashes []BlobHash) (missing []BlobHash, err error)
 }
 

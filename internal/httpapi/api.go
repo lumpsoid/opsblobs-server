@@ -327,18 +327,13 @@ func (a *API) handlePutBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, a.Cfg.MaxBlobSize)
-	data, err := io.ReadAll(r.Body)
+	created, err := a.Blobs.WriteBlobFrom(r.Context(), av.vaultID, hash, r.Body)
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			writeError(w, http.StatusRequestEntityTooLarge, "blob exceeds max size")
 			return
 		}
-		writeError(w, http.StatusBadRequest, "could not read body")
-		return
-	}
-	created, err := a.Blobs.WriteBlob(r.Context(), av.vaultID, hash, data)
-	if err != nil {
 		a.internalError(w, "put blob", err)
 		return
 	}
@@ -359,7 +354,7 @@ func (a *API) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid blob hash")
 		return
 	}
-	data, err := a.Blobs.ReadBlob(r.Context(), av.vaultID, hash)
+	rc, size, err := a.Blobs.OpenBlob(r.Context(), av.vaultID, hash)
 	if errors.Is(err, domain.ErrBlobNotFound) {
 		writeError(w, http.StatusNotFound, "blob not found")
 		return
@@ -368,9 +363,11 @@ func (a *API) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 		a.internalError(w, "get blob", err)
 		return
 	}
+	defer rc.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	_, _ = io.Copy(w, rc)
 }
 
 // ── Small helpers ─────────────────────────────────────────────────────────────
