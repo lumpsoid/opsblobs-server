@@ -93,6 +93,48 @@ func newVault(t *testing.T) (*Store, context.Context, string) {
 	return st, ctx, vaultID
 }
 
+// TestWriteBlobsParallelCreatedFlags checks that the parallel batch write records
+// every blob and returns created[] parallel to the input: true for first writes,
+// false for hashes already present. Uses enough blobs to cross the worker fan-out.
+func TestWriteBlobsParallelCreatedFlags(t *testing.T) {
+	st, ctx, vaultID := newVault(t)
+
+	// First batch: 200 distinct blobs, all new.
+	first := make([]domain.BlobInput, 200)
+	for i := range first {
+		first[i] = domain.BlobInput{Hash: hashN(t, i), Data: []byte(fmt.Sprintf("blob-%d", i))}
+	}
+	created, err := st.WriteBlobs(ctx, vaultID, first)
+	if err != nil {
+		t.Fatalf("first batch: %v", err)
+	}
+	for i, c := range created {
+		if !c {
+			t.Fatalf("first batch created[%d]: want true", i)
+		}
+	}
+
+	// Second batch overlaps the first on even indices; odd indices are new.
+	second := make([]domain.BlobInput, 200)
+	for i := range second {
+		n := i // even i reuses first's hashes (0..198); odd i is fresh (1000+)
+		if i%2 == 1 {
+			n = 1000 + i
+		}
+		second[i] = domain.BlobInput{Hash: hashN(t, n), Data: []byte(fmt.Sprintf("blob-%d", n))}
+	}
+	created, err = st.WriteBlobs(ctx, vaultID, second)
+	if err != nil {
+		t.Fatalf("second batch: %v", err)
+	}
+	for i, c := range created {
+		wantCreated := i%2 == 1 // even → dedup (false), odd → new (true)
+		if c != wantCreated {
+			t.Fatalf("second batch created[%d]: want %v, got %v", i, wantCreated, c)
+		}
+	}
+}
+
 // TestCheckBlobsChunking exercises CheckBlobs across the checkBlobsChunk boundary:
 // the missing set must be exact and in input order regardless of how the query is
 // batched.

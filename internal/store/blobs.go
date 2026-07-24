@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 )
@@ -127,19 +129,61 @@ func (s *Store) WriteBlobFrom(ctx context.Context, vaultID string, hash domain.B
 	return rows > 0, nil
 }
 
+// writeBlobFilesParallel writes every blob's bytes to disk, fanning the work
+// across up to GOMAXPROCS goroutines. The writes are independent — each blob path
+// is content-addressed, unlocked, and landed atomically (writeBlobFile) — so a
+// single batch can saturate parallel storage instead of grinding through its
+// blobs one syscall-chain at a time; this decouples per-request throughput from
+// the client's request concurrency. Worker w handles a static stripe of indices
+// (w, w+workers, …) so there is no shared work channel to deadlock on. It returns
+// the first error encountered; any already-written files remain as harmless,
+// content-addressed orphans (as documented on WriteBlobs).
+func (s *Store) writeBlobFilesParallel(vaultID string, blobs []domain.BlobInput) error {
+	workers := min(runtime.GOMAXPROCS(0), len(blobs))
+	if workers <= 1 {
+		for i := range blobs {
+			if err := s.writeBlobFile(s.blobPath(vaultID, blobs[i].Hash), blobs[i].Data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, workers) // one slot per worker; no lock needed
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(w int) {
+			defer wg.Done()
+			for i := w; i < len(blobs); i += workers {
+				if err := s.writeBlobFile(s.blobPath(vaultID, blobs[i].Hash), blobs[i].Data); err != nil {
+					errs[w] = err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // WriteBlobs stores a batch of blobs in one shot, backing the blobs:batch
-// endpoint (spec §5.5). It writes every blob's bytes to disk first (unlocked,
-// as in WriteBlob), then records all metadata under a single write transaction —
-// so a batch of N blobs costs one lock acquisition and one commit instead of N.
+// endpoint (spec §5.5). It writes every blob's bytes to disk first (unlocked and
+// fanned across workers, see writeBlobFilesParallel), then records all metadata
+// under a single write transaction — so a batch of N blobs costs one lock
+// acquisition and one commit instead of N.
 // The returned slice is parallel to blobs: created[i] is true iff blobs[i] was a
 // first write. On any error the already-written files remain (harmless orphans,
 // content-addressed) and the metadata is rolled back, so the whole batch can be
 // safely retried (idempotent by hash).
 func (s *Store) WriteBlobs(ctx context.Context, vaultID string, blobs []domain.BlobInput) ([]bool, error) {
-	for i := range blobs {
-		if err := s.writeBlobFile(s.blobPath(vaultID, blobs[i].Hash), blobs[i].Data); err != nil {
-			return nil, err
-		}
+	if err := s.writeBlobFilesParallel(vaultID, blobs); err != nil {
+		return nil, err
 	}
 
 	s.writeMu.Lock()
