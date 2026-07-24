@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,36 +34,47 @@ func (s *Store) blobPath(vaultID string, hash domain.BlobHash) string {
 	return filepath.Join(s.vaultBlobDir(vaultID), h[0:2], h[2:4], h)
 }
 
-// writeBlobFile lands the bytes at path via a temp file + atomic rename. It
-// takes no lock: a blob path is content-addressed, so two goroutines racing to
-// write the same hash write byte-identical bytes, and the rename is atomic —
-// the file is always either absent or a complete, correct copy. Keeping this
-// (the slow filesystem-metadata work) off the global writeMu is what lets a
-// client's concurrent uploads actually overlap on the server (see WriteBlob).
-func (s *Store) writeBlobFile(path string, data []byte) error {
+// writeBlobFileFrom streams the bytes from r to path via a temp file + atomic
+// rename, returning the number of bytes written. It takes no lock: a blob path
+// is content-addressed, so two goroutines racing to write the same hash write
+// byte-identical bytes, and the rename is atomic — the file is always either
+// absent or a complete, correct copy. Keeping this (the slow filesystem-metadata
+// work) off the global writeMu is what lets a client's concurrent uploads
+// actually overlap on the server (see WriteBlobFrom). Streaming through io.Copy's
+// fixed buffer keeps a large blob off the heap, so a 100 MB PUT never allocates
+// 100 MB.
+func (s *Store) writeBlobFileFrom(path string, r io.Reader) (int64, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return 0, err
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
+	n, err := io.Copy(tmp, r)
+	if err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return err
+		return 0, err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return err
+		return 0, err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
-		return err
+		return 0, err
 	}
-	return nil
+	return n, nil
+}
+
+// writeBlobFile lands in-memory bytes at path (the batch path, whose bytes are
+// already decoded in memory). It is a thin wrapper over the streaming core.
+func (s *Store) writeBlobFile(path string, data []byte) error {
+	_, err := s.writeBlobFileFrom(path, bytes.NewReader(data))
+	return err
 }
 
 // WriteBlob stores blob bytes idempotently by hash (spec §5.2). Returns created
@@ -89,6 +102,29 @@ func (s *Store) WriteBlob(ctx context.Context, vaultID string, hash domain.BlobH
 	// A first insert affects one row; an already-present blob is ignored (0 rows).
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+// WriteBlobFrom stores one blob's bytes idempotently by hash (spec §5.2),
+// streaming them from r (a request body) straight to disk instead of buffering
+// the whole blob in memory. The size recorded in the metadata row is the number
+// of bytes actually streamed. Like WriteBlob the file write is unlocked
+// (content-addressed + atomic) and only the metadata INSERT takes writeMu.
+// Returns created = true on first write, false if it already existed.
+func (s *Store) WriteBlobFrom(ctx context.Context, vaultID string, hash domain.BlobHash, r io.Reader) (created bool, err error) {
+	n, err := s.writeBlobFileFrom(s.blobPath(vaultID, hash), r)
+	if err != nil {
+		return false, err
+	}
+	s.writeMu.Lock()
+	res, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO blobs(vault_id, hash, size, created_at) VALUES(?,?,?,?)`,
+		vaultID, hash.String(), n, nowMS())
+	s.writeMu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	rows, _ := res.RowsAffected()
+	return rows > 0, nil
 }
 
 // WriteBlobs stores a batch of blobs in one shot, backing the blobs:batch
@@ -135,13 +171,35 @@ func (s *Store) WriteBlobs(ctx context.Context, vaultID string, blobs []domain.B
 	return created, nil
 }
 
-// ReadBlob returns a blob's bytes, or ErrBlobNotFound.
+// ReadBlob returns a blob's bytes, or ErrBlobNotFound. Prefer OpenBlob on the
+// hot download path; this whole-file read is retained for tests and callers that
+// genuinely want the bytes in memory.
 func (s *Store) ReadBlob(ctx context.Context, vaultID string, hash domain.BlobHash) ([]byte, error) {
 	data, err := os.ReadFile(s.blobPath(vaultID, hash))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrBlobNotFound
 	}
 	return data, err
+}
+
+// OpenBlob opens a blob's bytes for streaming to the client, returning the
+// reader and its size, or ErrBlobNotFound. The caller must Close the reader.
+// This keeps a download off the heap: the bytes go file-to-socket through a
+// fixed io.Copy buffer rather than being read whole into memory (see handleGetBlob).
+func (s *Store) OpenBlob(ctx context.Context, vaultID string, hash domain.BlobHash) (io.ReadCloser, int64, error) {
+	f, err := os.Open(s.blobPath(vaultID, hash))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, 0, ErrBlobNotFound
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	return f, fi.Size(), nil
 }
 
 // checkBlobsChunk bounds how many hashes go into a single `hash IN (...)` query.

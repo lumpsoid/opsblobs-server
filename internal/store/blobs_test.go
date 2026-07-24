@@ -1,13 +1,62 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"testing"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 )
+
+// TestWriteBlobFromAndOpenBlob covers the streaming PUT/GET path: WriteBlobFrom
+// records the streamed byte count and reports first-write vs dedup, OpenBlob
+// returns the exact bytes and size, and a missing blob is ErrBlobNotFound.
+func TestWriteBlobFromAndOpenBlob(t *testing.T) {
+	st, ctx, vaultID := newVault(t)
+	h := hashN(t, 7)
+	payload := bytes.Repeat([]byte("z"), 4096)
+
+	created, err := st.WriteBlobFrom(ctx, vaultID, h, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("write blob from: %v", err)
+	}
+	if !created {
+		t.Fatalf("first write: want created=true")
+	}
+
+	// Re-write the same hash → dedup (created=false).
+	created, err = st.WriteBlobFrom(ctx, vaultID, h, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("re-write blob from: %v", err)
+	}
+	if created {
+		t.Fatalf("second write: want created=false (dedup)")
+	}
+
+	rc, size, err := st.OpenBlob(ctx, vaultID, h)
+	if err != nil {
+		t.Fatalf("open blob: %v", err)
+	}
+	defer rc.Close()
+	if size != int64(len(payload)) {
+		t.Fatalf("size: want %d, got %d", len(payload), size)
+	}
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read blob: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("bytes mismatch: got %d bytes", len(got))
+	}
+
+	if _, _, err := st.OpenBlob(ctx, vaultID, hashN(t, 8)); !errors.Is(err, ErrBlobNotFound) {
+		t.Fatalf("open missing: want ErrBlobNotFound, got %v", err)
+	}
+}
 
 // hashN builds a deterministic, syntactically valid 64-hex blob key for index n.
 func hashN(t *testing.T, n int) domain.BlobHash {
