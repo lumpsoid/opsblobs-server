@@ -59,36 +59,42 @@ func TestWriteBlobFromAndOpenBlob(t *testing.T) {
 }
 
 // hashN builds a deterministic, syntactically valid 64-hex blob key for index n.
-func hashN(t *testing.T, n int) domain.BlobHash {
-	t.Helper()
+func hashN(tb testing.TB, n int) domain.BlobHash {
+	tb.Helper()
 	h, err := domain.ParseBlobHash(fmt.Sprintf("%064x", n))
 	if err != nil {
-		t.Fatalf("hashN(%d): %v", n, err)
+		tb.Fatalf("hashN(%d): %v", n, err)
 	}
 	return h
 }
 
-// newVault spins up a store with one user owning one vault, ready for blob writes
-// (the blobs table has an FK to vaults, so a vault row must exist first).
-func newVault(t *testing.T) (*Store, context.Context, string) {
-	t.Helper()
-	dir := t.TempDir()
+// newVault spins up a store under a fresh temp dir with one user owning one vault.
+func newVault(tb testing.TB) (*Store, context.Context, string) {
+	tb.Helper()
+	return newVaultAt(tb, tb.TempDir())
+}
+
+// newVaultAt is newVault with an explicit data directory, so benchmarks can place
+// the store (and its blob files) on real storage instead of a tmpfs temp dir. The
+// blobs table has an FK to vaults, so a vault row must exist before any blob write.
+func newVaultAt(tb testing.TB, dir string) (*Store, context.Context, string) {
+	tb.Helper()
 	st, err := Open(filepath.Join(dir, "test.db"), filepath.Join(dir, "blobs"))
 	if err != nil {
-		t.Fatalf("open store: %v", err)
+		tb.Fatalf("open store: %v", err)
 	}
-	t.Cleanup(func() { st.Close() })
+	tb.Cleanup(func() { st.Close() })
 	ctx := context.Background()
 
 	uname, _ := domain.NewUsername("alice")
 	pw, _ := domain.NewPassword("correct horse battery staple")
 	u, err := st.CreateUser(ctx, uname, pw)
 	if err != nil {
-		t.Fatalf("create user: %v", err)
+		tb.Fatalf("create user: %v", err)
 	}
 	const vaultID = "vault-1"
 	if err := st.ClaimVault(ctx, vaultID, u.ID); err != nil {
-		t.Fatalf("claim vault: %v", err)
+		tb.Fatalf("claim vault: %v", err)
 	}
 	return st, ctx, vaultID
 }
