@@ -70,6 +70,7 @@ func newHarness(t *testing.T) *harness {
 	api := &httpapi.API{
 		Auth:   st,
 		Vaults: usecase.VaultAccess{Owners: st, Claimer: st},
+		Owners: st,
 		OpsR:   st, OpsW: st, Blobs: st, Cfg: cfg,
 	}
 	mux := http.NewServeMux()
@@ -510,4 +511,116 @@ func TestLimits(t *testing.T) {
 		t.Fatalf("big blob: want 413, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
+}
+
+func preflightPath() string { return "/v1/vaults/" + vault + "/preflight" }
+
+type preflightResp struct {
+	Claimed  bool    `json:"claimed"`
+	KeyCheck *string `json:"keyCheck"`
+}
+
+// mkToken registers a second account and mints it a token, so tests can prove a
+// preflight by one account doesn't affect another's ability to claim.
+func mkToken(t *testing.T, st *store.Store, name string) (int64, string) {
+	t.Helper()
+	u := mkUser(t, st, name, "password123")
+	tok, err := st.CreateAPIToken(context.Background(), u.ID, domain.NewTokenName("test"))
+	if err != nil {
+		t.Fatalf("create token for %s: %v", name, err)
+	}
+	return u.ID, tok
+}
+
+func TestPreflightAuth(t *testing.T) {
+	h := newHarness(t)
+
+	// No token → 401.
+	resp := h.do("GET", preflightPath(), nil, "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no token: want 401, got %d", resp.StatusCode)
+	}
+
+	// Bad token → 401.
+	resp = h.do("GET", preflightPath(), nil, "not-a-real-token")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad token: want 401, got %d", resp.StatusCode)
+	}
+}
+
+// TestPreflightDoesNotClaim is the load-bearing property: pressing "Test
+// connection" on an unclaimed vault must report it un-claimed AND leave it
+// un-claimed, so another account can still become its owner.
+func TestPreflightDoesNotClaim(t *testing.T) {
+	h := newHarness(t)
+
+	// alice preflights a fresh vault → reachable, accessible, not yet claimed.
+	pf := decode[preflightResp](t, h.do("GET", preflightPath(), nil, h.token))
+	if pf.Claimed || pf.KeyCheck != nil {
+		t.Fatalf("fresh preflight: want {claimed:false, keyCheck:null}, got %+v", pf)
+	}
+
+	// bob (a different account) can now claim the vault by writing to it — proof
+	// alice's preflight didn't stake a claim.
+	_, bobToken := mkToken(t, h.store, "bob")
+	put := h.do("PUT", blobPath(hashA), []byte("bob's bytes"), bobToken)
+	put.Body.Close()
+	if put.StatusCode != http.StatusCreated {
+		t.Fatalf("bob claim via PUT: want 201, got %d", put.StatusCode)
+	}
+
+	// alice now sees the vault as owned by someone else → 403.
+	resp := h.do("GET", preflightPath(), nil, h.token)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("preflight after bob claim: want 403, got %d", resp.StatusCode)
+	}
+
+	// bob's own preflight sees it claimed.
+	pf = decode[preflightResp](t, h.do("GET", preflightPath(), nil, bobToken))
+	if !pf.Claimed {
+		t.Fatalf("bob preflight: want claimed:true, got %+v", pf)
+	}
+}
+
+// TestPreflightKeyCheck exercises the folded-in key-check fetch: the client
+// names the (client-derived) key-check blob via ?keyCheck=<hash> and gets its
+// bytes back in the same round-trip, or null when unstamped/unrequested.
+func TestPreflightKeyCheck(t *testing.T) {
+	h := newHarness(t)
+
+	// Stamp the vault: alice PUTs the key-check record (also claims the vault).
+	put := h.do("PUT", blobPath(hashA), []byte("key-check-bytes"), h.token)
+	put.Body.Close()
+	if put.StatusCode != http.StatusCreated {
+		t.Fatalf("stamp key-check: want 201, got %d", put.StatusCode)
+	}
+
+	// Without the param: claimed, but keyCheck null (server doesn't know the key).
+	pf := decode[preflightResp](t, h.do("GET", preflightPath(), nil, h.token))
+	if !pf.Claimed || pf.KeyCheck != nil {
+		t.Fatalf("no param: want {claimed:true, keyCheck:null}, got %+v", pf)
+	}
+
+	// Named present blob → its base64 bytes come back.
+	pf = decode[preflightResp](t, h.do("GET", preflightPath()+"?keyCheck="+hashA, nil, h.token))
+	want := base64.StdEncoding.EncodeToString([]byte("key-check-bytes"))
+	if pf.KeyCheck == nil || *pf.KeyCheck != want {
+		t.Fatalf("named present: want keyCheck %q, got %+v", want, pf)
+	}
+
+	// Named absent blob → null (unstamped from this device's perspective).
+	pf = decode[preflightResp](t, h.do("GET", preflightPath()+"?keyCheck="+hashB, nil, h.token))
+	if pf.KeyCheck != nil {
+		t.Fatalf("named absent: want keyCheck null, got %+v", pf)
+	}
+
+	// Malformed hash → 400.
+	resp := h.do("GET", preflightPath()+"?keyCheck=not-hex!", nil, h.token)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad keyCheck: want 400, got %d", resp.StatusCode)
+	}
 }

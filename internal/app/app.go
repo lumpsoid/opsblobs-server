@@ -49,6 +49,7 @@ func Handler(st *store.Store, cfg *config.Config, log *slog.Logger) (http.Handle
 	api := &httpapi.API{
 		Auth:   st,
 		Vaults: usecase.VaultAccess{Owners: st, Claimer: st},
+		Owners: st,
 		OpsR:   st, OpsW: st, Blobs: st,
 		Cfg: cfg, Log: log,
 	}

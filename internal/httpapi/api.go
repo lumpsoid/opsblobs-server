@@ -23,6 +23,7 @@ import (
 type API struct {
 	Auth   domain.TokenAuthenticator
 	Vaults domain.VaultAccess
+	Owners domain.VaultOwnerReader
 	OpsR   domain.OpLogReader
 	OpsW   domain.OpLogAppender
 	Blobs  domain.BlobStore
@@ -33,6 +34,7 @@ type API struct {
 // Register wires the spec endpoints onto mux. All live under
 // /v1/vaults/{vaultId}/ and require a Bearer token.
 func (a *API) Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/vaults/{vaultId}/preflight", a.handlePreflight)
 	mux.HandleFunc("GET /v1/vaults/{vaultId}/ops", a.handlePullOps)
 	mux.HandleFunc("POST /v1/vaults/{vaultId}/ops", a.handleAppendOps)
 	mux.HandleFunc("POST /v1/vaults/{vaultId}/blobs:check", a.handleCheckBlobs)
@@ -108,6 +110,17 @@ type fetchResJSON struct {
 	Blobs   []batchBlobJSON `json:"blobs"`   // hash + standard base64 of the bytes, for each held blob
 	Missing []string        `json:"missing"` // requested hashes the vault does not hold
 }
+
+type preflightResJSON struct {
+	Claimed  bool    `json:"claimed"`  // true once this account owns the vault
+	KeyCheck *string `json:"keyCheck"` // base64 of the key-check blob, or null when absent/unrequested
+}
+
+// maxKeyCheckBytes caps the key-check blob preflight will inline. The real
+// record is a sealed tag of ~100 bytes; anything larger isn't a key-check, so
+// preflight leaves it out rather than buffering a big blob into a JSON string
+// (large blobs belong on the streaming GET /blobs/{hash} path).
+const maxKeyCheckBytes = 64 << 10
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 
@@ -442,6 +455,90 @@ func (a *API) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, rc)
+}
+
+// handlePreflight is the side-effect-free setup probe behind the client's
+// "Test connection" button (and the "Unlock & verify" fingerprint check).
+// Unlike every other endpoint it must NOT claim the vault: it resolves the
+// Bearer token and reports whether this account owns the vault (401 bad token,
+// 403 owned by another account), reading the ownership verdict from the domain
+// without ever writing. A reachable 200 with the right token and no 403 is the
+// whole "server URL + token + vault" check the client needs.
+//
+// When the client passes ?keyCheck=<hash> and the owned vault holds that
+// (client-derived) key-check blob, its bytes come back base64-encoded so the
+// client can classify the passphrase as match/mismatch/unstamped in the same
+// round-trip. The server can't know which blob is the key-check record — its key
+// is derived client-side — so the client names it; the server only serves the
+// bytes of a blob the vault already holds. Otherwise keyCheck is null.
+func (a *API) handlePreflight(w http.ResponseWriter, r *http.Request) {
+	token, ok := bearerToken(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "missing or malformed Authorization header")
+		return
+	}
+	user, err := a.Auth.AuthenticateToken(r.Context(), token)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid token")
+		return
+	}
+	vaultID := r.PathValue("vaultId")
+	if vaultID == "" {
+		writeError(w, http.StatusBadRequest, "missing vaultId")
+		return
+	}
+
+	// Read the ownership verdict without claiming: the domain decides, we only
+	// map it. claim==true means "unclaimed — a first-touch would claim it", so
+	// it is not yet claimed; claim==false with no error means this account
+	// already owns it; ErrVaultForbidden means another account does.
+	owner, err := a.Owners.VaultOwner(r.Context(), vaultID)
+	if err != nil {
+		a.internalError(w, "preflight vault owner", err)
+		return
+	}
+	claim, err := domain.DecideVaultAccess(owner, user.ID)
+	if errors.Is(err, domain.ErrVaultForbidden) {
+		writeError(w, http.StatusForbidden, "vault owned by another account")
+		return
+	}
+	if err != nil {
+		a.internalError(w, "preflight decide access", err)
+		return
+	}
+	out := preflightResJSON{Claimed: !claim}
+
+	// Fold the key-check fetch into this round-trip when asked. Only an owned
+	// vault holds blobs, so we skip the lookup for an unclaimed one. A blob
+	// larger than a key-check record can plausibly be is left out (keyCheck stays
+	// null) — preflight is not a large-blob fetch path.
+	if raw := r.URL.Query().Get("keyCheck"); raw != "" && out.Claimed {
+		hash, err := domain.ParseBlobHash(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid keyCheck hash")
+			return
+		}
+		rc, size, err := a.Blobs.OpenBlob(r.Context(), vaultID, hash)
+		switch {
+		case errors.Is(err, domain.ErrBlobNotFound):
+			// unstamped — leave keyCheck null
+		case err != nil:
+			a.internalError(w, "preflight key-check", err)
+			return
+		default:
+			defer rc.Close()
+			if size <= maxKeyCheckBytes {
+				b, err := io.ReadAll(rc)
+				if err != nil {
+					a.internalError(w, "preflight read key-check", err)
+					return
+				}
+				s := base64.StdEncoding.EncodeToString(b)
+				out.KeyCheck = &s
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ── Small helpers ─────────────────────────────────────────────────────────────
