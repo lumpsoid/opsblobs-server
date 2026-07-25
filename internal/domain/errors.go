@@ -34,4 +34,9 @@ var (
 	ErrBlobNotFound = errors.New("blob not found")
 	// ErrInvalidHash is returned for a blob key that isn't a plausible hex hash.
 	ErrInvalidHash = errors.New("invalid blob hash")
+	// ErrBlobBatchTooLarge is returned when the blobs a batch download would
+	// return exceed the configured MaxBlobBatchSize combined (→ HTTP 413). The
+	// client should request fewer blobs, or fetch a large blob via single GET
+	// (which streams).
+	ErrBlobBatchTooLarge = errors.New("blob batch response exceeds max size")
 )

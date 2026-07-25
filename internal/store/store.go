@@ -42,14 +42,15 @@ type (
 )
 
 var (
-	ErrUserExists     = domain.ErrUserExists
-	ErrNoUser         = domain.ErrNoUser
-	ErrBadPassword    = domain.ErrBadPassword
-	ErrInvalidToken   = domain.ErrInvalidToken
-	ErrMissingBlob    = domain.ErrMissingBlob
-	ErrVaultForbidden = domain.ErrVaultForbidden
-	ErrBlobNotFound   = domain.ErrBlobNotFound
-	ErrInvalidHash    = domain.ErrInvalidHash
+	ErrUserExists        = domain.ErrUserExists
+	ErrNoUser            = domain.ErrNoUser
+	ErrBadPassword       = domain.ErrBadPassword
+	ErrInvalidToken      = domain.ErrInvalidToken
+	ErrMissingBlob       = domain.ErrMissingBlob
+	ErrVaultForbidden    = domain.ErrVaultForbidden
+	ErrBlobNotFound      = domain.ErrBlobNotFound
+	ErrInvalidHash       = domain.ErrInvalidHash
+	ErrBlobBatchTooLarge = domain.ErrBlobBatchTooLarge
 )
 
 // Store owns the database handle and the blob directory.

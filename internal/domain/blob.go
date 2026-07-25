@@ -35,3 +35,11 @@ type BlobInput struct {
 	Hash BlobHash
 	Data []byte
 }
+
+// BlobOutput is one blob in a batch download: its key plus the stored
+// (encrypted) bytes. It is the read-side counterpart of BlobInput — the value
+// ReadBlobs returns for each hash the vault actually holds.
+type BlobOutput struct {
+	Hash BlobHash
+	Data []byte
+}

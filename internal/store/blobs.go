@@ -216,6 +216,119 @@ func (s *Store) WriteBlobs(ctx context.Context, vaultID string, blobs []domain.B
 	return created, nil
 }
 
+// readBlobFilesParallel reads every hash's bytes from disk, fanning the work
+// across up to GOMAXPROCS goroutines — the read-side mirror of
+// writeBlobFilesParallel. The reads are independent (each blob path is
+// content-addressed and immutable), so a first-sync batch download can saturate
+// parallel storage instead of grinding one file at a time. Worker w handles a
+// static stripe of indices (w, w+workers, …). out[i] holds the bytes for
+// hashes[i]; a file that has gone missing since its metadata row was written
+// (a torn write, an orphaned row) leaves out[i] nil rather than failing the
+// whole batch — the caller treats a nil slot as "not held", exactly as the
+// single GET returns 404. It returns the first genuine (non-not-exist) error.
+func (s *Store) readBlobFilesParallel(vaultID string, hashes []domain.BlobHash) ([][]byte, error) {
+	out := make([][]byte, len(hashes))
+	read := func(i int) error {
+		data, err := os.ReadFile(s.blobPath(vaultID, hashes[i]))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // leave out[i] nil: reported as missing by the caller
+		}
+		if err != nil {
+			return err
+		}
+		out[i] = data
+		return nil
+	}
+
+	workers := min(runtime.GOMAXPROCS(0), len(hashes))
+	if workers <= 1 {
+		for i := range hashes {
+			if err := read(i); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, workers) // one slot per worker; no lock needed
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(w int) {
+			defer wg.Done()
+			for i := w; i < len(hashes); i += workers {
+				if err := read(i); err != nil {
+					errs[w] = err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// ReadBlobs reads a batch of blobs by hash (spec §5.6), the read-side
+// counterpart of WriteBlobs. Presence is defined by the blobs metadata table
+// (as in CheckBlobs), which also yields each blob's recorded size — so the
+// combined response size is bounded against maxTotalBytes *before* any file
+// bytes are read into memory. If it would be exceeded, the whole batch is
+// rejected with ErrBlobBatchTooLarge (the client should fetch fewer, or pull a
+// large blob via the streaming single GET). A requested hash the vault does not
+// hold is omitted from the result; duplicate input hashes are returned once.
+func (s *Store) ReadBlobs(ctx context.Context, vaultID string, hashes []domain.BlobHash, maxTotalBytes int64) ([]domain.BlobOutput, error) {
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, len(hashes))
+	for i, h := range hashes {
+		keys[i] = h.String()
+	}
+	sizes, err := presentBlobSizes(ctx, s.db, vaultID, keys)
+	if err != nil {
+		return nil, err
+	}
+
+	// Collect the present hashes once each (first occurrence wins), summing their
+	// sizes so an oversized batch is refused before we touch the filesystem.
+	present := make([]domain.BlobHash, 0, len(hashes))
+	seen := make(map[string]struct{}, len(hashes))
+	var total int64
+	for i, key := range keys {
+		size, ok := sizes[key]
+		if !ok {
+			continue // vault does not hold this blob → omitted (caller's missing set)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		total += size
+		if total > maxTotalBytes {
+			return nil, domain.ErrBlobBatchTooLarge
+		}
+		present = append(present, hashes[i])
+	}
+
+	data, err := s.readBlobFilesParallel(vaultID, present)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.BlobOutput, 0, len(present))
+	for i, h := range present {
+		if data[i] == nil {
+			continue // metadata row without bytes → treat as not held
+		}
+		out = append(out, domain.BlobOutput{Hash: h, Data: data[i]})
+	}
+	return out, nil
+}
+
 // ReadBlob returns a blob's bytes, or ErrBlobNotFound. Prefer OpenBlob on the
 // hot download path; this whole-file read is retained for tests and callers that
 // genuinely want the bytes in memory.
@@ -301,6 +414,53 @@ func presentBlobs(ctx context.Context, q queryer, vaultID string, hashes []strin
 		rows.Close()
 	}
 	return present, nil
+}
+
+// presentBlobSizes returns, for the subset of hashes the vault holds, each
+// blob's recorded size — the size-carrying sibling of presentBlobs, resolved in
+// the same chunks of checkBlobsChunk via `hash IN (...)`. It backs ReadBlobs'
+// pre-read size cap: summing these lets a batch download reject an oversized
+// response before reading any file bytes. A hash absent from the result is one
+// the vault does not hold.
+func presentBlobSizes(ctx context.Context, q queryer, vaultID string, hashes []string) (map[string]int64, error) {
+	sizes := make(map[string]int64, len(hashes))
+	for start := 0; start < len(hashes); start += checkBlobsChunk {
+		end := min(start+checkBlobsChunk, len(hashes))
+		chunk := hashes[start:end]
+
+		// args: vaultID followed by each hash; placeholders: one ? per hash.
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, vaultID)
+		var ph strings.Builder
+		for i, h := range chunk {
+			if i > 0 {
+				ph.WriteByte(',')
+			}
+			ph.WriteByte('?')
+			args = append(args, h)
+		}
+
+		rows, err := q.QueryContext(ctx,
+			`SELECT hash, size FROM blobs WHERE vault_id = ? AND hash IN (`+ph.String()+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var h string
+			var size int64
+			if err := rows.Scan(&h, &size); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			sizes[h] = size
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return sizes, nil
 }
 
 // CheckBlobs returns the subset of hashes the vault does not yet have (spec §5.1),

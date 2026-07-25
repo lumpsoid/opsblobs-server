@@ -210,3 +210,69 @@ func TestCheckBlobsDuplicatesAndEmpty(t *testing.T) {
 		t.Fatalf("check dup: want [hash2 hash2], got %v", missing)
 	}
 }
+
+// TestReadBlobsBatch covers the batch download path: present hashes come back
+// with their exact bytes (across the worker fan-out), an absent hash is omitted
+// (never an error), a duplicate present hash is returned once, and the combined
+// size cap rejects an oversized batch before any bytes are read.
+func TestReadBlobsBatch(t *testing.T) {
+	st, ctx, vaultID := newVault(t)
+
+	// 150 blobs — enough to cross the readBlobFilesParallel worker fan-out.
+	const n = 150
+	inputs := make([]domain.BlobInput, n)
+	for i := range inputs {
+		inputs[i] = domain.BlobInput{Hash: hashN(t, i), Data: []byte(fmt.Sprintf("blob-%d", i))}
+	}
+	if _, err := st.WriteBlobs(ctx, vaultID, inputs); err != nil {
+		t.Fatalf("seed batch: %v", err)
+	}
+
+	// Request every stored hash plus one absent (hashN(9999)) and a duplicate.
+	req := make([]domain.BlobHash, 0, n+2)
+	for i := range inputs {
+		req = append(req, hashN(t, i))
+	}
+	req = append(req, hashN(t, 9999), hashN(t, 0)) // absent + duplicate of index 0
+
+	out, err := st.ReadBlobs(ctx, vaultID, req, 1<<30)
+	if err != nil {
+		t.Fatalf("read blobs: %v", err)
+	}
+	// n present, each once (absent omitted, duplicate collapsed).
+	if len(out) != n {
+		t.Fatalf("read blobs: want %d, got %d", n, len(out))
+	}
+	byHash := make(map[string][]byte, len(out))
+	for _, b := range out {
+		if _, dup := byHash[b.Hash.String()]; dup {
+			t.Fatalf("read blobs: duplicate output for %s", b.Hash)
+		}
+		byHash[b.Hash.String()] = b.Data
+	}
+	for i := range inputs {
+		got, ok := byHash[hashN(t, i).String()]
+		if !ok {
+			t.Fatalf("read blobs: missing index %d", i)
+		}
+		if want := fmt.Sprintf("blob-%d", i); string(got) != want {
+			t.Fatalf("read blobs[%d]: want %q, got %q", i, want, got)
+		}
+	}
+	if _, ok := byHash[hashN(t, 9999).String()]; ok {
+		t.Fatalf("read blobs: absent hash should be omitted")
+	}
+
+	// Combined size cap: "blob-0".."blob-2" total 18 bytes; a 10-byte cap rejects
+	// the whole batch (before any file is read).
+	_, err = st.ReadBlobs(ctx, vaultID, []domain.BlobHash{hashN(t, 0), hashN(t, 1), hashN(t, 2)}, 10)
+	if !errors.Is(err, ErrBlobBatchTooLarge) {
+		t.Fatalf("size cap: want ErrBlobBatchTooLarge, got %v", err)
+	}
+
+	// Empty input is a nil-safe no-op.
+	empty, err := st.ReadBlobs(ctx, vaultID, nil, 1<<30)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("read empty: got %v, %v", empty, err)
+	}
+}

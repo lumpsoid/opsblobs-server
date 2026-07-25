@@ -398,6 +398,68 @@ func TestBatchBlobLimits(t *testing.T) {
 	}
 }
 
+func fetchPath() string { return "/v1/vaults/" + vault + "/blobs:fetch" }
+
+// fetchRes mirrors the blobs:fetch response wire shape.
+type fetchRes struct {
+	Blobs []struct {
+		Hash string `json:"hash"`
+		Data string `json:"data"`
+	} `json:"blobs"`
+	Missing []string `json:"missing"`
+}
+
+func TestBatchBlobFetch(t *testing.T) {
+	h := newHarness(t)
+
+	// Seed A and B via the batch upload; C is never uploaded.
+	resp := h.jsonReq("POST", batchPath(), map[string]any{
+		"blobs": []map[string]any{
+			{"hash": hashA, "data": b64("alpha")},
+			{"hash": hashB, "data": b64("bravo")},
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed batch: %d", resp.StatusCode)
+	}
+
+	// Fetch A, B, C in one call: A and B come back with bytes; C is missing.
+	res := decode[fetchRes](t, h.jsonReq("POST", fetchPath(),
+		map[string]any{"hashes": []string{hashA, hashB, hashC}}))
+	got := map[string]string{}
+	for _, b := range res.Blobs {
+		raw, err := base64.StdEncoding.DecodeString(b.Data)
+		if err != nil {
+			t.Fatalf("decode %s: %v", b.Hash, err)
+		}
+		got[b.Hash] = string(raw)
+	}
+	if len(got) != 2 || got[hashA] != "alpha" || got[hashB] != "bravo" {
+		t.Fatalf("fetch: got %v", got)
+	}
+	if len(res.Missing) != 1 || res.Missing[0] != hashC {
+		t.Fatalf("fetch: want missing [C], got %v", res.Missing)
+	}
+
+	// A syntactically-invalid key reports as missing (never reaches the store).
+	res = decode[fetchRes](t, h.jsonReq("POST", fetchPath(),
+		map[string]any{"hashes": []string{"not-hex!"}}))
+	if len(res.Blobs) != 0 || len(res.Missing) != 1 || res.Missing[0] != "not-hex!" {
+		t.Fatalf("fetch invalid: blobs %v missing %v", res.Blobs, res.Missing)
+	}
+
+	// More than MaxBlobsPerBatch (3) → 413.
+	resp = h.jsonReq("POST", fetchPath(), map[string]any{
+		"hashes": []string{hashA, hashB, hashC,
+			"ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized count: want 413, got %d", resp.StatusCode)
+	}
+}
+
 func TestPullPagination(t *testing.T) {
 	h := newHarness(t)
 	// Append 3 ops (MaxOpsPerPost=3).

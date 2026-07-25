@@ -37,6 +37,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/vaults/{vaultId}/ops", a.handleAppendOps)
 	mux.HandleFunc("POST /v1/vaults/{vaultId}/blobs:check", a.handleCheckBlobs)
 	mux.HandleFunc("POST /v1/vaults/{vaultId}/blobs:batch", a.handleBatchBlobs)
+	mux.HandleFunc("POST /v1/vaults/{vaultId}/blobs:fetch", a.handleFetchBlobs)
 	mux.HandleFunc("PUT /v1/vaults/{vaultId}/blobs/{hash}", a.handlePutBlob)
 	mux.HandleFunc("GET /v1/vaults/{vaultId}/blobs/{hash}", a.handleGetBlob)
 }
@@ -97,6 +98,15 @@ type batchReqJSON struct {
 
 type batchResJSON struct {
 	Count int `json:"count"` // number of blobs stored (== len(blobs) on success)
+}
+
+type fetchReqJSON struct {
+	Hashes []string `json:"hashes"`
+}
+
+type fetchResJSON struct {
+	Blobs   []batchBlobJSON `json:"blobs"`   // hash + standard base64 of the bytes, for each held blob
+	Missing []string        `json:"missing"` // requested hashes the vault does not hold
 }
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
@@ -314,6 +324,70 @@ func (a *API) handleBatchBlobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, batchResJSON{Count: len(inputs)})
+}
+
+// handleFetchBlobs returns many blobs' bytes in one request (spec §5.6), the
+// download-side mirror of blobs:batch — collapsing a first sync's thousands of
+// one-blob GET round-trips into a handful of calls. The body is JSON with the
+// requested hashes; the response carries each held blob (base64 bytes) plus a
+// missing list for hashes the vault does not hold (a hash absent here is a
+// legitimate "not held", not an error, matching the single GET's 404). It is
+// capped by MaxBlobsPerBatch (request count) and MaxBlobBatchSize (combined
+// response bytes); a batch whose blobs would exceed the latter is refused with
+// 413 so the client can request fewer or stream a large blob via single GET.
+func (a *API) handleFetchBlobs(w http.ResponseWriter, r *http.Request) {
+	av, ok := a.authVault(w, r)
+	if !ok {
+		return
+	}
+	var req fetchReqJSON
+	if !a.decodeJSON(w, r, &req) {
+		return
+	}
+	if len(req.Hashes) > a.Cfg.MaxBlobsPerBatch {
+		writeError(w, http.StatusRequestEntityTooLarge,
+			"too many blobs in one batch (max "+strconv.Itoa(a.Cfg.MaxBlobsPerBatch)+")")
+		return
+	}
+	// A syntactically-invalid key can't name a blob the vault holds, so it reports
+	// as missing (never reaching the store) — the tolerant behaviour of blobs:check.
+	parsed := make([]domain.BlobHash, 0, len(req.Hashes))
+	for _, raw := range req.Hashes {
+		if h, err := domain.ParseBlobHash(raw); err == nil {
+			parsed = append(parsed, h)
+		}
+	}
+
+	blobs, err := a.Blobs.ReadBlobs(r.Context(), av.vaultID, parsed, a.Cfg.MaxBlobBatchSize)
+	if err != nil {
+		if errors.Is(err, domain.ErrBlobBatchTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "blob batch response exceeds max size")
+			return
+		}
+		a.internalError(w, "fetch blobs", err)
+		return
+	}
+
+	out := fetchResJSON{
+		Blobs:   make([]batchBlobJSON, 0, len(blobs)),
+		Missing: make([]string, 0),
+	}
+	found := make(map[string]struct{}, len(blobs))
+	for _, b := range blobs {
+		found[b.Hash.String()] = struct{}{}
+		out.Blobs = append(out.Blobs, batchBlobJSON{
+			Hash: b.Hash.String(),
+			Data: base64.StdEncoding.EncodeToString(b.Data),
+		})
+	}
+	// Every requested hash the store did not return (unheld or invalid) is missing,
+	// reported in request order.
+	for _, raw := range req.Hashes {
+		if _, ok := found[raw]; !ok {
+			out.Missing = append(out.Missing, raw)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (a *API) handlePutBlob(w http.ResponseWriter, r *http.Request) {

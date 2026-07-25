@@ -66,6 +66,13 @@ type BlobStore interface {
 	// OpenBlob opens a blob for streaming to the client, returning the reader and
 	// its byte size, or ErrBlobNotFound. The caller must Close the reader.
 	OpenBlob(ctx context.Context, vaultID string, hash BlobHash) (rc io.ReadCloser, size int64, err error)
+	// ReadBlobs reads a batch of blobs by hash in one shot (the read-side
+	// counterpart of WriteBlobs). It returns a BlobOutput for each requested hash
+	// the vault holds; a hash the vault lacks is simply omitted, so the caller
+	// derives the missing set from the difference. It returns ErrBlobBatchTooLarge
+	// if the combined size of the present blobs would exceed maxTotalBytes,
+	// rejecting the whole batch before any bytes are read into memory.
+	ReadBlobs(ctx context.Context, vaultID string, hashes []BlobHash, maxTotalBytes int64) (blobs []BlobOutput, err error)
 	CheckBlobs(ctx context.Context, vaultID string, hashes []BlobHash) (missing []BlobHash, err error)
 }
 

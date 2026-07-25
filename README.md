@@ -180,6 +180,14 @@ GET /v1/vaults/{vaultId}/blobs/{hash}
 ```
 **200** `application/octet-stream` (encrypted bytes) · **404** if absent.
 
+### 6. Batch upload / download (first-sync fast path)
+
+For many small blobs, `POST /blobs:batch` (upload) and `POST /blobs:fetch`
+(download) collapse thousands of one-blob round-trips into a handful of JSON
+requests (base64 bytes). Single `PUT`/`GET` above stay the right choice for
+large blobs. Full request/response shapes, status codes, limits, and a client
+implementation sketch: **[docs/blobs-batch-api.md](docs/blobs-batch-api.md)**.
+
 ### Health
 
 ```
