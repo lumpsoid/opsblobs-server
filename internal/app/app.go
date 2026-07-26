@@ -58,14 +58,43 @@ func Handler(st *store.Store, cfg *config.Config, log *slog.Logger) (http.Handle
 		Cfg: cfg, Log: log,
 	}
 
+	webMux := http.NewServeMux()
+	webUI.Register(webMux)
+
 	mux := http.NewServeMux()
 	api.Register(mux)
-	webUI.Register(mux)
+	mux.Handle("/", securityHeaders(cfg, webMux))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
 	return withRequestID(logRequests(log, recoverPanic(log, mux))), nil
+}
+
+// securityHeaders sets browser-facing security headers on every web UI
+// response. It is registered only on the webUI sub-mux (mounted at "/"),
+// never on the /v1/ sync API or /healthz, since a CSP is meaningless on
+// JSON/binary responses and no client there interprets it anyway. The CSP
+// blocks scripts outright (`default-src 'none'`, no `script-src` override) —
+// the templates carry no <script> tags today, so this makes that a
+// guarantee rather than an accident; `style-src 'unsafe-inline'` is required
+// by the templates' inline <style> block and style= attributes.
+// Strict-Transport-Security is only sent when Cfg.CookieSecure is true
+// (i.e. the server is actually behind TLS) so the header never claims a
+// guarantee plain HTTP can't back up.
+func securityHeaders(cfg *config.Config, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy",
+			"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; "+
+				"form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+		if cfg.CookieSecure {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // logRequests is a tiny access log; it deliberately records only method, path,

@@ -117,6 +117,76 @@ func TestFullServerRegisterToSync(t *testing.T) {
 	}
 }
 
+// TestSecurityHeaders confirms the web UI carries the P4 security headers,
+// the /v1/ sync API and /healthz are unaffected, and Strict-Transport-Security
+// only appears when Cfg.CookieSecure is true.
+func TestSecurityHeaders(t *testing.T) {
+	cfg := testConfig(t)
+	handler, closer, err := app.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(func() { _ = closer.Close() })
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	resp, err := http.Get(srv.URL + "/login")
+	if err != nil {
+		t.Fatalf("GET /login: %v", err)
+	}
+	resp.Body.Close()
+	for _, h := range []string{"X-Content-Type-Options", "Referrer-Policy", "Content-Security-Policy"} {
+		if resp.Header.Get(h) == "" {
+			t.Errorf("/login: missing header %q", h)
+		}
+	}
+	if got := resp.Header.Get("Strict-Transport-Security"); got != "" {
+		t.Errorf("/login: Strict-Transport-Security = %q, want empty (CookieSecure is false)", got)
+	}
+
+	resp, err = http.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	resp.Body.Close()
+	for _, h := range []string{"X-Content-Type-Options", "Content-Security-Policy"} {
+		if got := resp.Header.Get(h); got != "" {
+			t.Errorf("/healthz: header %q = %q, want unset", h, got)
+		}
+	}
+
+	if code := syncReq(t, srv.URL, "GET", "/v1/vaults/nope/ops?since=0", "", ""); code != http.StatusUnauthorized {
+		t.Fatalf("unauthed /v1 request: want 401, got %d", code)
+	}
+	resp = doAuthed(t, srv.URL, "GET", "/v1/vaults/nope/ops?since=0", "", "")
+	resp.Body.Close()
+	for _, h := range []string{"X-Content-Type-Options", "Content-Security-Policy"} {
+		if got := resp.Header.Get(h); got != "" {
+			t.Errorf("/v1/...: header %q = %q, want unset", h, got)
+		}
+	}
+
+	// A second server with CookieSecure=true must send HSTS.
+	secureCfg := testConfig(t)
+	secureCfg.CookieSecure = true
+	secureHandler, secureCloser, err := app.New(secureCfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("app.New (secure): %v", err)
+	}
+	t.Cleanup(func() { _ = secureCloser.Close() })
+	secureSrv := httptest.NewServer(secureHandler)
+	t.Cleanup(secureSrv.Close)
+
+	resp, err = http.Get(secureSrv.URL + "/login")
+	if err != nil {
+		t.Fatalf("GET /login (secure): %v", err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("Strict-Transport-Security"); got == "" {
+		t.Errorf("/login (secure cfg): Strict-Transport-Security not set")
+	}
+}
+
 func doAuthed(t *testing.T, base, method, path, token, body string) *http.Response {
 	t.Helper()
 	var r io.Reader
