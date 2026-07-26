@@ -2002,7 +2002,7 @@ was marked blocking, so no user confirmation was needed before writing code.
 
 ## P16 — Dedicated static system user for systemd, plus a one-shot setup script
 
-**Category:** ops/deployability. **Status:** TODO.
+**Category:** ops/deployability. **Status:** DECIDED AGAINST.
 
 ### Current state
 
@@ -2077,6 +2077,35 @@ static-user unit variant)
   no changed ownership on already-correct directories).
 - No new `go.mod` dependency — this item is a systemd unit file plus a shell
   script.
+
+### Outcome (decided against)
+
+- Discussed the blocking "Decision needed" with the user directly: does a
+  static `vault-sync` account give *more isolation* than `DynamicUser=yes` if
+  the server process itself is compromised? No — both are a unique,
+  exclusive, unprivileged, non-login UID scoped to this one service's data;
+  `DynamicUser=yes` additionally implies the same category of hardening
+  (`NoNewPrivileges=yes`, `RemoveIPC=yes`, `ProtectSystem=strict`, private
+  `/tmp`) that the static-user unit variant would also need spelled out
+  explicitly. The two modes are equivalent on containment.
+- The one real difference is **predictability**, not isolation: a static
+  user is a nameable, stable `/etc/passwd` account other tooling (cron,
+  `authorized_keys` `command=` restrictions, manual `chown`) can reference
+  ahead of time, where `DynamicUser`'s UID is real but invisible outside the
+  unit itself. The user confirmed none of P16's motivating use cases
+  (cron-driven `server backup`/`server export`, a restricted deploy SSH key,
+  hand `chown`-ing `/var/lib/vault-sync`) are actually needed right now.
+- Given that, the user decided **not** to add the static-user path at all —
+  `docs/vault-sync-static-user.service` and `scripts/setup-server.sh` were
+  **not** created. P10's `DynamicUser=yes` + `StateDirectory=vault-sync`
+  remains the only, and sole documented, systemd deployment shape. No files
+  changed, no new `go.mod` entry.
+- If a future need does arise (e.g. cron backups or a restricted deploy key
+  actually get adopted), this item can be revisited from scratch — the
+  target shape and acceptance criteria above are still a valid design if
+  that day comes; only the default-mode decision was resolved (moot, since
+  nothing was built) and the item was closed as not needed today rather than
+  implemented.
 
 ---
 
