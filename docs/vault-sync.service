@@ -1,11 +1,14 @@
 # Example systemd unit for operators who don't want Docker.
 #
 # Install:
-#   go build -trimpath -ldflags="-s -w -X main.version=$(git describe --tags --always --dirty)" \
-#     -o /usr/local/bin/vsync-server ./cmd/server
 #   cp docs/vault-sync.service /etc/systemd/system/vault-sync.service
 #   systemctl daemon-reload
-#   systemctl enable --now vault-sync
+#   sudo ./scripts/install.sh
+#
+# scripts/install.sh builds the binary (scripts/build.sh, same -ldflags
+# version-stamping as above), installs it to /usr/local/bin/vsync-server,
+# and enables/restarts the unit — rolling back to the previous binary if the
+# new one fails its healthcheck. Upgrading later is the same one command.
 #
 # DynamicUser=yes + StateDirectory= is systemd's standard way to run as an
 # unprivileged, per-service user without manually creating one or chown-ing

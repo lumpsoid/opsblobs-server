@@ -261,6 +261,9 @@ go build -trimpath -ldflags="-s -w -X main.version=$(git describe --tags --alway
   -o vsync-server ./cmd/server
 ```
 
+Or use [`scripts/build.sh`](scripts/build.sh), which runs the same command (honoring `GOOS`/
+`GOARCH` for cross-compiling) and writes the binary plus a `.sha256` checksum to `dist/`.
+
 Open <http://localhost:8080>, register, and create an API token. Configure the plugin with the
 server URL, your `vaultId`, the token, and your vault passphrase.
 
@@ -285,7 +288,10 @@ docker run -p 127.0.0.1:8080:8080 -v vault-sync-data:/data vault-sync-server
 
 Prefer running without Docker? [`docs/vault-sync.service`](docs/vault-sync.service) is a
 systemd unit example that runs the binary as an unprivileged, dynamically-allocated user with its
-data directory managed by systemd.
+data directory managed by systemd. [`scripts/install.sh`](scripts/install.sh) automates upgrading
+that deployment: it atomically replaces `/usr/local/bin/vsync-server`, restarts the unit, polls the
+binary's own `healthcheck` subcommand, and rolls back to the previous binary if the new one doesn't
+come up healthy.
 
 > **Behind HTTPS:** the server itself only speaks plain HTTP. Put it behind a TLS-terminating
 > reverse proxy — [`docs/deploy-caddy-example.md`](docs/deploy-caddy-example.md) is a complete

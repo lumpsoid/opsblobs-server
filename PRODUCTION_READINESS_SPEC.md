@@ -1730,7 +1730,7 @@ server import -in /path/to/vault-sync-export.tar [-force]
 
 ## P14 — Maintenance scripts: build & install a release artifact
 
-**Category:** ops/deployability. **Status:** TODO.
+**Category:** ops/deployability. **Status:** DONE.
 
 ### Current state
 
@@ -1797,6 +1797,72 @@ consistent with the "stdlib-only" philosophy already applied to the Go code):
   healthcheck and rolls back to the previous binary, leaving the service
   running the old version and the script exiting non-zero.
 - No new `go.mod` dependency — this item is shell scripts only.
+
+### Outcome (applied)
+
+Asked the user the one item flagged "Decision needed" (the cross-compilation
+target approach) before writing any code: confirmed the recommended default
+— `GOOS`/`GOARCH` env vars only, no hardcoded build matrix.
+
+- `scripts/build.sh` (new): resolves the repo root from its own location (so
+  it works regardless of the caller's cwd), computes `GOOS`/`GOARCH` from the
+  env (defaulting to the host's native target via `go env`), builds
+  `./cmd/server` with `CGO_ENABLED=0` and the exact P8/Dockerfile
+  `-trimpath -ldflags="-s -w -X main.version=$(git describe --tags --always
+  --dirty)"` pattern, writes the binary to
+  `dist/vsync-server-<version>-<GOOS>-<GOARCH>`, writes a `.sha256` next to
+  it (`sha256sum`, falling back to `shasum -a 256` if unavailable), and
+  prints the binary's absolute path on stdout (status messages go to
+  stderr, so `install.sh` can capture just the path via command
+  substitution).
+- `scripts/install.sh` (new): requires root; takes an optional binary path
+  argument, building one natively via `build.sh` if none is given; verifies
+  the adjacent `.sha256` if present; copies the binary to a temp path next
+  to `/usr/local/bin/vsync-server` and `mv`s it into place atomically;
+  copies the current binary to `vsync-server.previous` first if one exists;
+  restarts the `vault-sync` unit (or `enable --now` if not yet active);
+  polls the binary's own `healthcheck` subcommand (P10) for up to 30s,
+  running it with whatever environment the systemd unit itself declares
+  (via `systemctl show -p Environment`) so a customized `SYNC_ADDR` in the
+  unit is honored rather than assumed away; on success exits 0; on failure,
+  moves `vsync-server.previous` back into place, restarts the unit again,
+  and exits 1 (or exits 1 immediately, with no restart attempt, if there's
+  no previous binary to restore — e.g. a broken first-ever install).
+- `.gitignore`: added `/dist/`, since `build.sh` writes release artifacts
+  there.
+- `README.md`: "Quick start" now links `scripts/build.sh` as an alternative
+  to the hand-typed version-stamped build command; the non-Docker paragraph
+  now links `scripts/install.sh` and describes its atomic-swap/healthcheck/
+  rollback behavior.
+- `docs/vault-sync.service`: header comment's "Install" block now points at
+  `scripts/install.sh` (which builds and installs in one step) instead of
+  the hand-typed `go build` + manual copy it previously documented.
+- Verified: `gofmt -l .` (clean), `go vet ./...`, `go build ./...`, and
+  `go test ./... -race` all pass; no `go.mod` change. `shellcheck` on both
+  scripts reports no issues.
+  - Ran `scripts/build.sh` directly: produced
+    `dist/vsync-server-090ec2b-linux-amd64` (matching `git describe`'s
+    `090ec2b` for the checked-out commit) plus a matching `.sha256`, which
+    `sha256sum -c` verified. Started the binary, confirmed its startup log
+    and (indirectly, since the same `version` value backs both, per P8) its
+    `GET /version` report `090ec2b`.
+  - Confirmed the environment-sourcing behavior `install.sh` relies on is
+    real, not assumed: running `vsync-server healthcheck` against a
+    non-default `SYNC_ADDR` without exporting that same var fails (`EOF`,
+    wrong port); exporting it first succeeds — exactly the mismatch
+    `install.sh` avoids by reading the unit's declared environment before
+    invoking `healthcheck`.
+  - `install.sh` itself was exercised end-to-end against a scratch copy
+    (root-check stripped, `TARGET` pointed at a scratch directory, `PATH`
+    prepended with a stub `systemctl`) rather than a real host — installing
+    a real systemd unit and running as root wasn't something to do
+    unprompted against this shared dev machine. First run installed a
+    stub "good" binary (that exits 0 on `healthcheck`): exit 0, binary in
+    place, `systemctl restart` invoked. Second run installed a stub "bad"
+    binary (that always exits 1): healthcheck timed out, `install.sh`
+    restored the previous (good) binary's contents, called
+    `systemctl restart` again, and exited 1 — matching the acceptance
+    criteria's simulated-bad-build scenario exactly.
 
 ---
 

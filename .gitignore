@@ -2,6 +2,7 @@
 /vsync-server
 /server
 *.exe
+/dist/
 
 # Runtime data (SQLite db + blob store)
 /data/
