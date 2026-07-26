@@ -25,6 +25,11 @@ import (
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
 )
 
+// version is overridden via -ldflags at build time, e.g.
+// -ldflags="-X main.version=$(git describe --tags --always --dirty)". A plain
+// `go build`/`go run` with no ldflags leaves it as "dev".
+var version = "dev"
+
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -56,7 +61,7 @@ func runServer(log *slog.Logger) error {
 		return err
 	}
 
-	handler, closer, err := app.New(cfg, log)
+	handler, closer, err := app.New(cfg, log, version)
 	if err != nil {
 		return err
 	}
@@ -87,7 +92,7 @@ func runServer(log *slog.Logger) error {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Info("listening", "addr", ln.Addr().String(), "data", cfg.DataDir, "registration", cfg.AllowRegistration)
+	log.Info("listening", "version", version, "addr", ln.Addr().String(), "data", cfg.DataDir, "registration", cfg.AllowRegistration)
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

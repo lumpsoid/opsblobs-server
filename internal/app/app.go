@@ -1,11 +1,12 @@
 // Package app assembles the full Vault Sync HTTP handler — the sync API, the
-// account web UI, and /healthz — behind the request log middleware. It is the
-// single source of truth for how the server is wired, shared by cmd/server and
-// by integration tests so the two can never drift.
+// account web UI, /healthz, and /version — behind the request log middleware.
+// It is the single source of truth for how the server is wired, shared by
+// cmd/server and by integration tests so the two can never drift.
 package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -27,12 +28,12 @@ import (
 // running server uses it. The returned io.Closer owns the store; the caller must
 // Close it when the handler is no longer needed. On error the store is already
 // closed and the returned handler/closer are nil.
-func New(cfg *config.Config, log *slog.Logger) (http.Handler, io.Closer, error) {
+func New(cfg *config.Config, log *slog.Logger, version string) (http.Handler, io.Closer, error) {
 	st, err := store.Open(cfg.DBPath, cfg.BlobDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open store: %w", err)
 	}
-	handler, err := Handler(st, cfg, log)
+	handler, err := Handler(st, cfg, log, version)
 	if err != nil {
 		_ = st.Close()
 		return nil, nil, err
@@ -43,7 +44,7 @@ func New(cfg *config.Config, log *slog.Logger) (http.Handler, io.Closer, error) 
 // Handler wires the API and web UI onto a fresh mux over an already-open store.
 // It is separated from New so tests that want to inspect or reuse the store can
 // open it themselves and still get the identical routing.
-func Handler(st *store.Store, cfg *config.Config, log *slog.Logger) (http.Handler, error) {
+func Handler(st *store.Store, cfg *config.Config, log *slog.Logger, version string) (http.Handler, error) {
 	webUI, err := web.New(web.Deps{
 		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st,
 		AdminVaults: st, AdminDelete: st,
@@ -89,6 +90,10 @@ func Handler(st *store.Store, cfg *config.Config, log *slog.Logger) (http.Handle
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		m.WriteText(w)
+	})
+	mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"version": version})
 	})
 	return withRequestID(logRequests(log, recordMetrics(m, recoverPanic(log, m, mux)))), nil
 }

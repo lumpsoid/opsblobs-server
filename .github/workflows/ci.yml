@@ -25,8 +25,13 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
+      - name: Compute version
+        id: version
+        run: echo "value=$(git describe --tags --always --dirty)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
           context: .
           push: false
+          build-args: |
+            VERSION=${{ steps.version.outputs.value }}

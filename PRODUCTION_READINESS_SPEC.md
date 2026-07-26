@@ -1057,7 +1057,7 @@ jobs:
 
 ## P8 — No version stamping
 
-**Category:** ops/deployability. **Status:** TODO.
+**Category:** ops/deployability. **Status:** DONE.
 
 ### Current state
 
@@ -1105,6 +1105,43 @@ go build -trimpath -ldflags="-s -w -X main.version=$(git describe --tags --alway
   command, and `dev` when built with plain `go build` (no ldflags) — i.e.
   nothing breaks for a quick local `go run`.
 - `GET /version` returns the same string as the startup log.
+
+### Outcome (applied)
+
+- `cmd/server/main.go`: added `var version = "dev"`, overridable via
+  `-ldflags="-X main.version=..."`. The startup log line now reads
+  `log.Info("listening", "version", version, "addr", ..., "data", ...,
+  "registration", ...)`.
+- `internal/app/app.go`: `New` and `Handler` (the single source of truth for
+  routing, shared by `cmd/server` and integration tests) now take a `version
+  string` parameter. A new `GET /version` route returns
+  `{"version": "..."}` as JSON, built from the same value logged at startup —
+  the two can never drift since both read the one parameter passed in at
+  construction. All call sites (`cmd/server/main.go`,
+  `internal/app/app_test.go`, `internal/app/metrics_test.go`) updated
+  accordingly; test call sites pass a literal test version string.
+- `internal/app/app_test.go`: added `TestVersionEndpoint`, confirming
+  `GET /version` returns the exact version string the handler was
+  constructed with.
+- `Dockerfile`: build stage gained `ARG VERSION=dev` and now builds with
+  `-ldflags="-s -w -X main.version=${VERSION}"`.
+- `.github/workflows/ci.yml`: the `docker` job computes
+  `git describe --tags --always --dirty` into a step output and passes it as
+  `build-args: VERSION=...` to `docker/build-push-action`, so the CI-built
+  image is actually stamped rather than the `ARG` default silently going
+  unused.
+- `README.md`: `### Health` now documents `GET /version` alongside
+  `/healthz`; `## Quick start` gained the version-stamped build command next
+  to the plain one.
+- Verified end-to-end (no test covers the ldflags path itself): built the
+  binary once with
+  `-ldflags="-s -w -X main.version=v9.9.9-test"` and once with plain
+  `go build`, ran both, and confirmed `GET /version` and the startup log
+  line report `v9.9.9-test` and `dev` respectively.
+- `docker build` itself could not be exercised locally (no `docker` binary in
+  this environment) — the Dockerfile change mirrors the exact `-ldflags`
+  pattern already verified for the local `go build`, and the CI `docker` job
+  now exercises the real build-arg path on every push.
 
 ---
 

@@ -158,7 +158,7 @@ func TestRecordMetricsTracksBytesAndDuration(t *testing.T) {
 // Prometheus text-exposition format (HELP/TYPE lines, correct content type,
 // no auth required per P6's decision).
 func TestMetricsEndpointServesPrometheusFormat(t *testing.T) {
-	handler, closer, err := New(metricsTestConfig(t), nil)
+	handler, closer, err := New(metricsTestConfig(t), nil, "test-version")
 	if err != nil {
 		t.Fatalf("New() error: %v", err)
 	}

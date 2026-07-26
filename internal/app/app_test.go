@@ -50,7 +50,7 @@ var tokenRe = regexp.MustCompile(`vsk_[A-Za-z0-9_-]+`)
 // web UI, minting a Bearer token, and using that token against the sync API on
 // the same mux.
 func TestFullServerRegisterToSync(t *testing.T) {
-	handler, closer, err := app.New(testConfig(t), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler, closer, err := app.New(testConfig(t), slog.New(slog.NewTextHandler(io.Discard, nil)), "test-version")
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestHealthzReportsDBUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	handler, err := app.Handler(st, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler, err := app.Handler(st, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), "test-version")
 	if err != nil {
 		t.Fatalf("app.Handler: %v", err)
 	}
@@ -150,12 +150,38 @@ func TestHealthzReportsDBUnavailable(t *testing.T) {
 	}
 }
 
+// TestVersionEndpoint confirms GET /version (P8) reports back whatever
+// version string the handler was built with, so operators can correlate
+// shared logs/support requests with a running build.
+func TestVersionEndpoint(t *testing.T) {
+	handler, closer, err := app.New(testConfig(t), slog.New(slog.NewTextHandler(io.Discard, nil)), "v1.2.3-test")
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(func() { _ = closer.Close() })
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	resp, err := http.Get(srv.URL + "/version")
+	if err != nil {
+		t.Fatalf("GET /version: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /version: want 200, got %d %q", resp.StatusCode, body)
+	}
+	if want := `{"version":"v1.2.3-test"}`; strings.TrimSpace(string(body)) != want {
+		t.Fatalf("GET /version body = %q, want %q", body, want)
+	}
+}
+
 // TestSecurityHeaders confirms the web UI carries the P4 security headers,
 // the /v1/ sync API and /healthz are unaffected, and Strict-Transport-Security
 // only appears when Cfg.CookieSecure is true.
 func TestSecurityHeaders(t *testing.T) {
 	cfg := testConfig(t)
-	handler, closer, err := app.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler, closer, err := app.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), "test-version")
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}
@@ -202,7 +228,7 @@ func TestSecurityHeaders(t *testing.T) {
 	// A second server with CookieSecure=true must send HSTS.
 	secureCfg := testConfig(t)
 	secureCfg.CookieSecure = true
-	secureHandler, secureCloser, err := app.New(secureCfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	secureHandler, secureCloser, err := app.New(secureCfg, slog.New(slog.NewTextHandler(io.Discard, nil)), "test-version")
 	if err != nil {
 		t.Fatalf("app.New (secure): %v", err)
 	}

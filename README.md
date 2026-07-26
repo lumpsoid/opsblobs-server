@@ -192,6 +192,7 @@ implementation sketch: **[docs/blobs-batch-api.md](docs/blobs-batch-api.md)**.
 
 ```
 GET /healthz  →  200 "ok"
+GET /version  →  200 {"version": "..."}
 ```
 
 ### Client sync round (how the endpoints compose)
@@ -250,6 +251,14 @@ Package layout: `cmd/server` (entrypoint), `internal/config`, `internal/store` (
 ```sh
 go build -o vsync-server ./cmd/server
 SYNC_DATA_DIR=./data SYNC_ADDR=:8080 ./vsync-server
+```
+
+A plain build like the one above reports its version as `dev` (from `GET /version` and the
+startup log). To stamp a real version, build with:
+
+```sh
+go build -trimpath -ldflags="-s -w -X main.version=$(git describe --tags --always --dirty)" \
+  -o vsync-server ./cmd/server
 ```
 
 Open <http://localhost:8080>, register, and create an API token. Configure the plugin with the

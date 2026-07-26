@@ -1,11 +1,12 @@
 # ---- build ----
 FROM golang:1.26 AS build
+ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 # Pure-Go (modernc sqlite), so CGO can stay off → a static binary.
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/vsync-server ./cmd/server
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/vsync-server ./cmd/server
 
 # ---- run ----
 FROM gcr.io/distroless/static-debian12
