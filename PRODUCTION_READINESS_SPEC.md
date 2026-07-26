@@ -687,7 +687,7 @@ func securityHeaders(next http.Handler) http.Handler {
 
 ## P5 — `/healthz` doesn't check anything
 
-**Category:** observability. **Status:** TODO.
+**Category:** observability. **Status:** DONE.
 
 ### Current state
 
@@ -753,6 +753,32 @@ mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
   up" (see `[[client-repo-location]]`-style integration tests in the sibling
   client repo, and any Docker/CI healthcheck added in P7/P10) keep working
   unchanged.
+
+### Outcome (applied)
+
+- `internal/store/store.go`: new `func (s *Store) Ping(ctx context.Context)
+  error { return s.db.PingContext(ctx) }`, placed next to `Close`.
+- `internal/domain/ports.go`: new narrow port `HealthChecker` (`Ping(ctx
+  context.Context) error`), under a new `── App-level ports (internal/app)
+  ──` section — the first port that backs `internal/app` directly rather
+  than `internal/httpapi` or `internal/web`.
+- `internal/app/app.go`: `GET /healthz` now does `var health
+  domain.HealthChecker = st` (so the closure depends on the port, not the
+  concrete `*store.Store`) and calls `health.Ping(ctx)` with a 2-second
+  `context.WithTimeout` derived from the request context, exactly per the
+  spec's target shape. On error it logs `"healthz db ping failed"` (when
+  `log != nil`) and responds `503` with body `db unavailable`; on success it
+  responds `200 ok`, unchanged from before. Single combined liveness+
+  readiness check, no second endpoint added.
+- `internal/app/app_test.go`: new `TestHealthzReportsDBUnavailable` — opens
+  a store directly, wires it through `app.Handler`, closes the store's DB
+  handle out from under the already-running server, then asserts `/healthz`
+  returns `503`. The existing `TestFullServerRegisterToSync` already asserts
+  `/healthz` returns `200 ok` on a healthy store, covering the "unchanged in
+  normal operation" half of the acceptance criteria.
+- No new `go.mod` dependency — `database/sql.DB.PingContext` is stdlib.
+- `gofmt -l .` (empty), `go vet ./...`, `go build ./...`, and
+  `go test ./... -race` all pass.
 
 ---
 

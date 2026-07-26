@@ -16,6 +16,7 @@ import (
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/app"
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
+	"github.com/lumpsoid/obsidian-sync-server/internal/store"
 )
 
 // testConfig builds a full server config rooted at a temp dir, with limits set
@@ -114,6 +115,38 @@ func TestFullServerRegisterToSync(t *testing.T) {
 	// A request with no token must be rejected — the API auth layer is wired in.
 	if code := syncReq(t, srv.URL, "GET", "/v1/vaults/"+vault+"/ops?since=0", "", ""); code != http.StatusUnauthorized {
 		t.Fatalf("no-token pull: want 401, got %d", code)
+	}
+}
+
+// TestHealthzReportsDBUnavailable confirms /healthz (P5) goes 503 once the
+// store's DB connection is actually gone, rather than always reporting 200
+// regardless of whether the process can serve real requests.
+func TestHealthzReportsDBUnavailable(t *testing.T) {
+	cfg := testConfig(t)
+	st, err := store.Open(cfg.DBPath, cfg.BlobDir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	handler, err := app.Handler(st, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("app.Handler: %v", err)
+	}
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	// Sever the DB connection out from under the already-wired handler.
+	if err := st.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+
+	resp, err := http.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("healthz after DB close: want 503, got %d %q", resp.StatusCode, body)
 	}
 }
 

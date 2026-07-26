@@ -142,3 +142,12 @@ type LoginAttemptTracker interface {
 	// Reset clears key's failure count, called on a successful attempt.
 	Reset(key string)
 }
+
+// ── App-level ports (internal/app) ──────────────────────────────────────────
+
+// HealthChecker is a cheap liveness probe, backing GET /healthz. It reports
+// whether the underlying store is actually reachable, not just that the HTTP
+// listener is up.
+type HealthChecker interface {
+	Ping(ctx context.Context) error
+}

@@ -5,6 +5,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
+	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 	"github.com/lumpsoid/obsidian-sync-server/internal/httpapi"
 	"github.com/lumpsoid/obsidian-sync-server/internal/reqid"
 	"github.com/lumpsoid/obsidian-sync-server/internal/store"
@@ -64,7 +66,18 @@ func Handler(st *store.Store, cfg *config.Config, log *slog.Logger) (http.Handle
 	mux := http.NewServeMux()
 	api.Register(mux)
 	mux.Handle("/", securityHeaders(cfg, webMux))
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	var health domain.HealthChecker = st
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := health.Ping(ctx); err != nil {
+			if log != nil {
+				log.Error("healthz db ping failed", "err", err)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("db unavailable"))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})

@@ -150,4 +150,7 @@ func migrate(db *sql.DB) error {
 // Close releases the database handle.
 func (s *Store) Close() error { return s.db.Close() }
 
+// Ping is a cheap liveness probe for the database, backing GET /healthz.
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
 func nowMS() int64 { return time.Now().UnixMilli() }
