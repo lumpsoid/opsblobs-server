@@ -361,6 +361,45 @@ blob directory grows right along with it — plan backup retention/capacity acco
 
 ---
 
+## Export/import
+
+`backup` (above) is for disaster recovery on the *same* box: a hot database snapshot, with the
+blob directory backed up separately by the operator. **Export/import** is a different job — moving
+or migrating a *whole instance* to another machine or deployment style (Docker → bare-metal
+systemd, handing an instance to a different operator, standing up a throwaway copy for
+support/debugging) — bundled into one portable archive so there's nothing to manually stitch back
+together.
+
+```sh
+vsync-server export -out /path/to/vault-sync-export.tar
+vsync-server import -in /path/to/vault-sync-export.tar
+```
+
+`export` takes a consistent `VACUUM INTO` snapshot of the database (the same mechanism as
+`backup`), tars it together with every file under the blob directory, and adds a `manifest.json`
+(schema version, exporting server's version, export time, blob count). No compression is applied —
+blobs are encrypted ciphertext and don't compress meaningfully.
+
+`import` extracts the archive into this instance's configured `SYNC_DB_PATH`/`SYNC_BLOB_DIR`,
+validating the manifest and running `PRAGMA integrity_check` on the extracted database *before*
+moving anything into place, so a bad archive never leaves a half-imported instance behind.
+
+**`import` targets a fresh instance only.** It refuses to run — touching nothing — if the data
+directory already holds a database or blob files, unless `-force` is passed:
+
+```sh
+vsync-server import -in vault-sync-export.tar
+# import: data directory is not empty (use -force to overwrite)
+vsync-server import -in vault-sync-export.tar -force
+```
+
+`import` does **not** merge two instances' data. Importing into an instance that already has its
+own vaults/ops/blobs (with `-force`) overwrites that data rather than combining it — reconciling
+independently-operated instances (id collisions, overlapping vaults, conflicting op sequences) is
+out of scope.
+
+---
+
 ## Resolved v1 decisions
 
 The protocol spec left several questions open for the server build; v1 resolves them as:

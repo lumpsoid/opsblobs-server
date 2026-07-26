@@ -1557,7 +1557,7 @@ checkpoints/GC):
 
 ## P13 — No export/import commands (portable, single-archive data migration)
 
-**Category:** ops/deployability. **Status:** TODO.
+**Category:** ops/deployability. **Status:** DONE.
 
 ### Current state
 
@@ -1648,6 +1648,83 @@ server import -in /path/to/vault-sync-export.tar [-force]
 - README/docs gain an "Export/import" section distinguishing this from P11's
   backup (disaster recovery on the same instance) vs. this (moving/migrating
   a whole instance).
+
+### Decisions confirmed with the user
+
+- **Archive compression:** plain `tar`, no gzip — the recommended default, confirmed.
+- **Merge vs. fresh-instance-only:** fresh-instance-only for v1 — the
+  recommended default, confirmed.
+
+### Outcome (applied)
+
+- `internal/store/export.go` (new): `func (s *Store) Export(ctx
+  context.Context, outPath, serverVersion string) error`. Calls the existing
+  `Backup` (P11's `VACUUM INTO`) into a temp dir to get the consistent DB
+  snapshot, walks `s.blobDir` to collect every blob file (also giving an
+  accurate `blob_count` up front), then writes a plain `archive/tar` (no
+  `compress/gzip`, per the confirmed decision) containing `manifest.json`,
+  `vault-sync.db`, and `blobs/<same relative path as on disk>` for every blob
+  file — preserving the existing per-vault hash-sharded directory structure
+  unchanged. `Manifest` is `{schema_version, server_version, exported_at,
+  blob_count}`; `ManifestSchemaVersion = 1` is exported so `Import` can check
+  compatibility.
+- `internal/store/import.go` (new): package-level `func Import(ctx
+  context.Context, archivePath, dbPath, blobDir string, force bool)
+  (ImportSummary, error)` (a package function, not a `*Store` method, since a
+  fresh instance has no store to open yet). Sequence: (1) unless `force`,
+  refuse via `ErrDataDirNotEmpty` if `dbPath` already exists non-empty or
+  `blobDir` already contains any file — touching nothing; (2) extract the
+  whole archive into a temp dir (a `safeJoin` zip-slip guard rejects any
+  entry that would escape the temp dir); (3) reject a manifest whose
+  `schema_version` doesn't match `ManifestSchemaVersion`
+  (`ErrManifestSchemaMismatch`); (4) run `PRAGMA integrity_check` against the
+  extracted (not-yet-installed) database file, failing loudly before
+  anything is moved into place if it isn't `"ok"`; (5) move the validated DB
+  file and blob tree into `dbPath`/`blobDir` (`moveFile`/`moveBlobTree`, a
+  `rename`-then-copy+remove fallback for cross-filesystem temp dirs); (6)
+  open the newly-installed store and return counts (`VaultCount`, `OpCount`,
+  `BlobRowCount`, live `BlobCount` from disk) alongside the manifest, for the
+  CLI's confirmation summary.
+- `cmd/server/export.go` / `cmd/server/import.go` (new): `server export -out
+  <path>` and `server import -in <path> [-force]`, following the exact
+  `seed.go`/`backup.go` shape (`flag.NewFlagSet`, `config.Load()`, call the
+  one store entry point, print a result). `export` opens the live store the
+  same way `backup` does and passes `main.go`'s `version` var through as
+  `server_version`. `import` does not open a store itself (there may be
+  nothing valid to open yet) — it calls `store.Import` directly with
+  `cfg.DBPath`/`cfg.BlobDir`.
+- `cmd/server/main.go`: dispatches `server export ...` / `server import ...`
+  alongside the existing subcommands; doc comment at the top of the file
+  updated to list both.
+- `README.md`: new `## Export/import` section (between "Backup & restore"
+  and "Resolved v1 decisions") explicitly contrasting it with P11's backup,
+  documenting the `-force` refusal behavior and its exact error message, and
+  stating plainly that import does not merge two instances' data.
+- `internal/store/export_test.go` (new):
+  - `TestExportImportRoundTrip` — populates a store (via the existing
+    `newVault` fixture) with ops and content-addressed blobs (real SHA-256
+    hashes computed from the blob bytes, so the "filename matches content
+    hash" acceptance criterion is meaningful — `blobs_test.go`'s `hashN`
+    helper uses syntactically-valid but synthetic hashes, which won't
+    satisfy that check), exports, imports into a fresh empty temp dir, then
+    asserts: manifest fields round-trip, post-import row/file counts match
+    what was written, `PRAGMA integrity_check` passes on the installed DB,
+    and every extracted blob file's SHA-256 matches its filename.
+  - `TestImportRefusesNonEmptyDataDirWithoutForce` — seeds a second,
+    independent store directly at the destination paths `Import` will be
+    given, confirms a non-`-force` import returns `ErrDataDirNotEmpty` and
+    leaves the existing database file's bytes byte-for-byte unchanged, then
+    confirms `-force` proceeds and overwrites.
+- Manually verified end-to-end beyond the automated tests: built the binary,
+  ran `server seed`, `server export -out ...`, `server import -in ...` into
+  a fresh empty data dir, confirmed the printed summary, confirmed a second
+  `import` without `-force` against that now-populated dir refuses with the
+  documented error and non-zero exit, and confirmed `-force` overwrites
+  successfully.
+- No new `go.mod` dependency — `archive/tar` is stdlib; the confirmed
+  no-gzip decision means `compress/gzip` was never needed either.
+- `gofmt -l .` (empty), `go vet ./...`, `go build ./...`, and
+  `go test ./... -race` all pass.
 
 ---
 

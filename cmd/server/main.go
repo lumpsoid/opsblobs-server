@@ -14,6 +14,11 @@
 //	server backup ..    write a consistent hot-backup snapshot of the database
 //	                    to -out (VACUUM INTO); safe to run while the server
 //	                    keeps serving requests
+//	server export ..    write a single portable archive (database + all blobs)
+//	                    to -out, for moving/migrating a whole instance
+//	server import ..    extract an export archive from -in into this
+//	                    instance's data dir (fresh instances only; -force to
+//	                    overwrite an already-populated one)
 package main
 
 import (
@@ -64,6 +69,20 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "backup" {
 		if err := runBackup(os.Args[2:]); err != nil {
 			log.Error("backup", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "export" {
+		if err := runExport(os.Args[2:]); err != nil {
+			log.Error("export", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "import" {
+		if err := runImport(os.Args[2:]); err != nil {
+			log.Error("import", "err", err)
 			os.Exit(1)
 		}
 		return
