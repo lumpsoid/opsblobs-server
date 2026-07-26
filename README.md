@@ -291,7 +291,18 @@ systemd unit example that runs the binary as an unprivileged, dynamically-alloca
 data directory managed by systemd. [`scripts/install.sh`](scripts/install.sh) automates upgrading
 that deployment: it atomically replaces `/usr/local/bin/vsync-server`, restarts the unit, polls the
 binary's own `healthcheck` subcommand, and rolls back to the previous binary if the new one doesn't
-come up healthy.
+come up healthy. To upgrade a remote host over SSH from your dev machine — the bare-metal
+equivalent of `podman save | ssh host podman load` — use
+[`scripts/deploy-remote.sh`](scripts/deploy-remote.sh):
+
+```sh
+./scripts/deploy-remote.sh admin@vault.example.com          # defaults to linux/amd64
+./scripts/deploy-remote.sh admin@vault.example.com linux/arm64
+```
+
+It cross-compiles locally, ships the binary and `install.sh` itself to the remote host, runs
+`install.sh` there via `ssh`/`sudo` (so the same rollback behavior applies), and finishes by
+fetching `GET /version` over the remote's loopback to confirm the new build is actually live.
 
 > **Behind HTTPS:** the server itself only speaks plain HTTP. Put it behind a TLS-terminating
 > reverse proxy — [`docs/deploy-caddy-example.md`](docs/deploy-caddy-example.md) is a complete

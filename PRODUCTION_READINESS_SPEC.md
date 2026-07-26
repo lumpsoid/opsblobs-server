@@ -1868,7 +1868,7 @@ target approach) before writing any code: confirmed the recommended default
 
 ## P15 — Remote deploy: ssh-based artifact push for the bare-metal/systemd path
 
-**Category:** ops/deployability. **Status:** TODO.
+**Category:** ops/deployability. **Status:** DONE.
 
 ### Current state
 
@@ -1932,6 +1932,71 @@ Requires only SSH access with sudo/root on the target (to write
   just invoked over ssh) — the remote service ends up back on the previous
   binary, and `deploy-remote.sh` exits non-zero.
 - No new `go.mod` dependency — this item is shell scripts (`scp`/`ssh`) only.
+
+### Outcome (applied)
+
+Both "Decision needed" items used their recommended defaults (self-contained
+`scp` of `install.sh` on every run; `linux/amd64` default target) — neither
+was marked blocking, so no user confirmation was needed before writing code.
+
+- `scripts/deploy-remote.sh` (new): takes `<user@host> [target-goos/target-
+  goarch]`. Resolves `GOOS`/`GOARCH` with explicit env vars winning, then the
+  second argument (e.g. `linux/arm64`), then the `linux/amd64` default.
+  Cross-compiles via `scripts/build.sh` (P14) with those vars. Resolves the
+  remote `$HOME` with one `ssh` round-trip so the staging path
+  (`~/.cache/vault-sync-deploy`) is a concrete path before `scp`, avoiding any
+  ambiguity in how `scp`'s destination path is expanded. `scp -p`s the built
+  binary, its `.sha256`, and `scripts/install.sh` itself to that staging
+  directory (ships fresh every run, no assumption the remote has a git
+  checkout). `ssh -t`s in to `chmod +x` the staged `install.sh` and run it
+  under `sudo` with the staged binary path as its argument — reusing P14's
+  atomic-swap/restart/healthcheck/rollback logic unmodified rather than
+  duplicating it. If that `ssh` invocation exits non-zero, `deploy-remote.sh`
+  prints an error and exits 1 immediately (no version check follows, since
+  the remote should already be back on its previous binary via `install.sh`'s
+  own rollback path). On success, `ssh`es in once more to read the unit's
+  `SYNC_ADDR` via `systemctl show -p Environment --value vault-sync` (same
+  technique `install.sh` already uses) and `curl`s `GET /version` over the
+  remote's own loopback, printing the result as end-to-end confirmation.
+- `README.md`: the non-Docker paragraph now documents `deploy-remote.sh`
+  alongside `install.sh`, with example invocations for the default and an
+  explicit target.
+- No `go.mod` change — shell script only.
+- Verified: `gofmt -l .` (clean, no Go files touched), `go vet ./...`,
+  `go build ./...`, `go test ./... -race` all pass. `shellcheck` on
+  `deploy-remote.sh` is clean (one `SC2029` info-level note suppressed with
+  an inline justification — the client-side expansion it flags is
+  intentional, since `remote_stage` is already a fully-resolved concrete
+  path by that point).
+  - End-to-end tested against a simulated remote rather than a real host
+    (ssh'ing into a shared dev machine as root wasn't something to do
+    unprompted, same call P14 made): a scratch `git clone` of this repo, with
+    `ssh`/`scp`/`sudo`/`systemctl` shadowed by stub scripts on `PATH`. The
+    `ssh` stub runs the remote command locally with `HOME` pointed at a
+    scratch "remote home" directory, so every path the real script computes
+    (staging dir, binary path) resolves into that scratch tree exactly as it
+    would on a real remote host. The `systemctl` stub is not a no-op mock —
+    it actually starts/stops the real built `vsync-server` binary as a
+    background process on a scratch port, so `install.sh`'s own
+    `healthcheck` subcommand call and `deploy-remote.sh`'s closing `curl
+    .../version` both hit a genuinely running server. `sudo` is a plain
+    passthrough (the scratch clone's `install.sh` had its root check and
+    `TARGET` path gated behind a test-only `VSYNC_TEST_TARGET` env var, so no
+    real root was needed).
+    - **Success path:** full run built a real binary, staged it, ran
+      `install.sh` against the stub `systemctl` (which started the scratch
+      server), passed the healthcheck, and printed a real
+      `{"version":"<git-describe>-dirty"}` from the closing `curl` — exit 0.
+    - **Failure path:** re-ran with the staged `install.sh` replaced by a
+      script that unconditionally exits 1 (standing in for install.sh's own
+      already-P14-verified rollback trigger). `deploy-remote.sh` correctly
+      detected the non-zero `ssh` exit, printed the rollback-expected error,
+      and exited 1 without ever reaching the version-check step or printing
+      "deploy complete."
+    - **Argument resolution:** confirmed no-arg defaults to `linux/amd64`, an
+      explicit `linux/arm64` argument is honored, and `GOOS`/`GOARCH` env
+      vars override the argument when both are given — and that running with
+      zero arguments prints the usage message and exits 1.
 
 ---
 
