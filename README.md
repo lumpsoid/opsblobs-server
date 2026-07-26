@@ -331,3 +331,7 @@ gofmt -l .
 
 Checkpoints/snapshots, server-side blob GC, multi-node deployment, and account recovery / token
 rotation beyond create-and-revoke.
+
+## License
+
+[GNU AGPL-3.0](LICENSE) — see the `LICENSE` file for the full text.

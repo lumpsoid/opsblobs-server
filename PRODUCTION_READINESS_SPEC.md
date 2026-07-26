@@ -1147,7 +1147,7 @@ go build -trimpath -ldflags="-s -w -X main.version=$(git describe --tags --alway
 
 ## P9 — No LICENSE file
 
-**Category:** ops/deployability. **Status:** TODO — **Decision needed, blocking.**
+**Category:** ops/deployability. **Status:** DONE.
 
 ### Current state
 
@@ -1188,6 +1188,30 @@ recoverable-by-code-review the way a config default is.
   no license section at all — confirmed it doesn't, from the earlier read).
 - `go.mod`/module metadata needs no change (Go doesn't encode license info
   there).
+
+### Outcome (applied)
+
+Asked the user which license to apply (this item was flagged
+"Decision needed, blocking" — not picked silently). The user's context: the
+project is currently for personal use, but there's a real possibility of
+later offering a paid, self-maintained hosted version while keeping the
+project open source. Recommended and applied **AGPL-3.0**: as the sole
+copyright holder the user isn't restricted by it, but it stops third parties
+from forking the code, running it as a competing hosted service, and keeping
+their modifications closed — the "SaaS loophole" the spec's own analysis
+called out, and the license most in line with an end-to-end-encrypted,
+privacy-motivated project.
+
+- Added `LICENSE` at the repo root with the full, verbatim GNU AGPL-3.0
+  license text (fetched from `gnu.org` to guarantee an exact, unmodified
+  reproduction), with the "how to apply" template block filled in:
+  `Vault Sync ... Copyright (C) 2026  lumpsoid`.
+- Added a `## License` section to `README.md` (after "Not in v1") linking to
+  the `LICENSE` file.
+- `go.mod` untouched, per the acceptance criteria.
+- Verified: `gofmt -l .` (clean), `go vet ./...`, `go build ./...`, and
+  `go test ./... -race` all pass — this item is docs/legal-text only, so no
+  test coverage was expected or needed.
 
 ---
 
