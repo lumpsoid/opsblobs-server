@@ -46,6 +46,25 @@ type Config struct {
 	// AllowRegistration gates the public /register page. When false, no new
 	// accounts can be created through the web UI.
 	AllowRegistration bool
+
+	// LoginMaxAttempts / LoginWindow bound brute-force guessing against
+	// POST /login: a source (keyed independently by username and by client
+	// IP) gets no more than LoginMaxAttempts failures inside LoginWindow
+	// before further attempts are denied (spec P2).
+	LoginMaxAttempts int
+	LoginWindow      time.Duration
+	// RegisterMaxAttempts / RegisterWindow bound automated account-creation
+	// spam against POST /register, keyed by client IP only (no account
+	// exists yet to key on).
+	RegisterMaxAttempts int
+	RegisterWindow      time.Duration
+	// TrustProxyHeaders, when true, resolves the client IP used by the
+	// login/register throttles from the first entry of X-Forwarded-For
+	// instead of the raw socket address (r.RemoteAddr). Only enable this
+	// when the server sits behind an operator-controlled reverse proxy that
+	// sets this header itself — an internet client can otherwise spoof it to
+	// frame another IP or dodge the per-IP limit entirely.
+	TrustProxyHeaders bool
 }
 
 // Load reads configuration from environment variables, applying defaults.
@@ -63,6 +82,12 @@ func Load() (*Config, error) {
 		SessionTTL:         time.Duration(envInt64("SYNC_SESSION_TTL_HOURS", 720)) * time.Hour,
 		CookieSecure:       envBool("SYNC_COOKIE_SECURE", false),
 		AllowRegistration:  envBool("SYNC_ALLOW_REGISTRATION", true),
+
+		LoginMaxAttempts:    int(envInt64("SYNC_LOGIN_MAX_ATTEMPTS", 10)),
+		LoginWindow:         time.Duration(envInt64("SYNC_LOGIN_WINDOW_MINUTES", 5)) * time.Minute,
+		RegisterMaxAttempts: int(envInt64("SYNC_REGISTER_MAX_ATTEMPTS", 20)),
+		RegisterWindow:      time.Duration(envInt64("SYNC_REGISTER_WINDOW_MINUTES", 60)) * time.Minute,
+		TrustProxyHeaders:   envBool("SYNC_TRUST_PROXY_HEADERS", false),
 	}
 	c.DBPath = env("SYNC_DB_PATH", filepath.Join(c.DataDir, "vault-sync.db"))
 	c.BlobDir = env("SYNC_BLOB_DIR", filepath.Join(c.DataDir, "blobs"))
@@ -84,6 +109,18 @@ func Load() (*Config, error) {
 	}
 	if c.DefaultPullLimit <= 0 || c.MaxPullLimit < c.DefaultPullLimit {
 		return nil, fmt.Errorf("invalid pull-limit configuration")
+	}
+	if c.LoginMaxAttempts <= 0 {
+		return nil, fmt.Errorf("SYNC_LOGIN_MAX_ATTEMPTS must be positive")
+	}
+	if c.LoginWindow <= 0 {
+		return nil, fmt.Errorf("SYNC_LOGIN_WINDOW_MINUTES must be positive")
+	}
+	if c.RegisterMaxAttempts <= 0 {
+		return nil, fmt.Errorf("SYNC_REGISTER_MAX_ATTEMPTS must be positive")
+	}
+	if c.RegisterWindow <= 0 {
+		return nil, fmt.Errorf("SYNC_REGISTER_WINDOW_MINUTES must be positive")
 	}
 	return c, nil
 }

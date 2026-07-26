@@ -44,6 +44,8 @@ func Handler(st *store.Store, cfg *config.Config, log *slog.Logger) (http.Handle
 	webUI, err := web.New(web.Deps{
 		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st,
 		AdminVaults: st, AdminDelete: st,
+		LoginAttempts:    store.NewLoginThrottle(cfg.LoginWindow),
+		RegisterAttempts: store.NewLoginThrottle(cfg.RegisterWindow),
 	}, cfg, log)
 	if err != nil {
 		return nil, fmt.Errorf("init web ui: %w", err)

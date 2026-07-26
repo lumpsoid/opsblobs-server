@@ -29,10 +29,16 @@ func newWebServer(t *testing.T, allowReg bool) (*httptest.Server, *store.Store, 
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	cfg := &config.Config{SessionTTL: time.Hour, AllowRegistration: allowReg}
+	cfg := &config.Config{
+		SessionTTL: time.Hour, AllowRegistration: allowReg,
+		LoginMaxAttempts: 10, LoginWindow: 5 * time.Minute,
+		RegisterMaxAttempts: 20, RegisterWindow: time.Hour,
+	}
 	w, err := web.New(web.Deps{
 		Accounts: st, Auth: st, Sessions: st, Tokens: st, Vaults: st,
 		AdminVaults: st, AdminDelete: st,
+		LoginAttempts:    store.NewLoginThrottle(cfg.LoginWindow),
+		RegisterAttempts: store.NewLoginThrottle(cfg.RegisterWindow),
 	}, cfg, nil)
 	if err != nil {
 		t.Fatalf("web.New: %v", err)
@@ -117,6 +123,121 @@ func TestLoginWrongPassword(t *testing.T) {
 	if !strings.Contains(html, "Invalid username or password") {
 		t.Fatalf("expected invalid-login message")
 	}
+}
+
+// freshClient returns an http.Client with its own cookie jar (no session)
+// that doesn't auto-follow redirects, so 303s can be asserted on directly.
+func freshClient() *http.Client {
+	jar, _ := cookiejar.New(nil)
+	return &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
+func TestLoginBruteForceThrottle(t *testing.T) {
+	srv, _, c := newWebServer(t, true)
+	postForm(t, c, srv.URL+"/register", url.Values{"username": {"alice"}, "password": {"supersecret"}}).Body.Close()
+
+	c2 := freshClient()
+	for i := 0; i < 10; i++ {
+		resp := postForm(t, c2, srv.URL+"/login", url.Values{"username": {"alice"}, "password": {"wrong"}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("attempt %d: got %d, want 200", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	// The 11th rapid failed attempt is throttled before Authenticate ever runs.
+	resp := postForm(t, c2, srv.URL+"/login", url.Values{"username": {"alice"}, "password": {"wrong"}})
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("11th attempt: got %d, want 429", resp.StatusCode)
+	}
+	if html := body(t, resp); !strings.Contains(html, "Invalid username or password") {
+		t.Fatalf("429 response should reuse the generic flash text, got:\n%s", html)
+	}
+
+	// Even the correct password is denied while throttled — the lockout
+	// blocks the key, not just repeated bad guesses.
+	resp2 := postForm(t, c2, srv.URL+"/login", url.Values{"username": {"alice"}, "password": {"supersecret"}})
+	if resp2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("correct password while throttled: got %d, want 429", resp2.StatusCode)
+	}
+	resp2.Body.Close()
+}
+
+func TestLoginSuccessResetsThrottle(t *testing.T) {
+	srv, _, c := newWebServer(t, true)
+	postForm(t, c, srv.URL+"/register", url.Values{"username": {"alice"}, "password": {"supersecret"}}).Body.Close()
+
+	c2 := freshClient()
+	for i := 0; i < 5; i++ {
+		postForm(t, c2, srv.URL+"/login", url.Values{"username": {"alice"}, "password": {"wrong"}}).Body.Close()
+	}
+
+	// A successful login resets the counter for both throttle keys.
+	resp := postForm(t, c2, srv.URL+"/login", url.Values{"username": {"alice"}, "password": {"supersecret"}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("login after 5 failures: got %d, want 303", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// A fresh run of bad guesses starts from zero, not from 5 — it takes a
+	// full 10 more before the 11th is throttled again.
+	c3 := freshClient()
+	for i := 0; i < 10; i++ {
+		r := postForm(t, c3, srv.URL+"/login", url.Values{"username": {"alice"}, "password": {"wrong"}})
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("post-reset attempt %d: got %d, want 200 (not yet throttled)", i+1, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+}
+
+func TestLoginDenialDoesNotLeakReason(t *testing.T) {
+	srv, _, c := newWebServer(t, true)
+	postForm(t, c, srv.URL+"/register", url.Values{"username": {"alice"}, "password": {"supersecret"}}).Body.Close()
+
+	const wantFlash = "Invalid username or password."
+
+	badPassword := body(t, postForm(t, freshClient(), srv.URL+"/login", url.Values{"username": {"alice"}, "password": {"wrong"}}))
+	if !strings.Contains(badPassword, wantFlash) {
+		t.Fatalf("bad-password flash = %q, want to contain %q", badPassword, wantFlash)
+	}
+
+	unknownUser := body(t, postForm(t, freshClient(), srv.URL+"/login", url.Values{"username": {"nobody"}, "password": {"whatever"}}))
+	if !strings.Contains(unknownUser, wantFlash) {
+		t.Fatalf("unknown-username flash = %q, want to contain %q", unknownUser, wantFlash)
+	}
+
+	throttledClient := freshClient()
+	for i := 0; i < 10; i++ {
+		postForm(t, throttledClient, srv.URL+"/login", url.Values{"username": {"carol"}, "password": {"wrong"}}).Body.Close()
+	}
+	rateLimited := body(t, postForm(t, throttledClient, srv.URL+"/login", url.Values{"username": {"carol"}, "password": {"wrong"}}))
+	if !strings.Contains(rateLimited, wantFlash) {
+		t.Fatalf("rate-limited flash = %q, want to contain %q", rateLimited, wantFlash)
+	}
+}
+
+func TestRegisterIPThrottle(t *testing.T) {
+	srv, _, _ := newWebServer(t, true)
+
+	c := freshClient()
+	for i := 0; i < 20; i++ {
+		// Deliberately invalid (empty username) so no accounts pile up; each
+		// still counts as a failed attempt against the IP throttle.
+		resp := postForm(t, c, srv.URL+"/register", url.Values{"username": {""}, "password": {"supersecret"}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("attempt %d: got %d, want 200", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	resp := postForm(t, c, srv.URL+"/register", url.Values{"username": {"dave"}, "password": {"supersecret"}})
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("21st registration attempt: got %d, want 429", resp.StatusCode)
+	}
+	resp.Body.Close()
 }
 
 func TestRegistrationDisabled(t *testing.T) {

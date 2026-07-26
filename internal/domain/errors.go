@@ -20,6 +20,10 @@ var (
 	ErrPasswordTooShort = errors.New("password is too short")
 	// ErrInvalidToken is returned for an unknown or malformed Bearer token.
 	ErrInvalidToken = errors.New("invalid or unknown token")
+	// ErrTooManyAttempts is returned when a login or registration attempt
+	// exceeds the configured brute-force threshold for its throttle key
+	// (→ HTTP 429).
+	ErrTooManyAttempts = errors.New("too many attempts")
 
 	// ErrMissingBlob is returned when an op references a blob that was never
 	// uploaded (spec §4.2 → HTTP 422). Push blobs before ops.

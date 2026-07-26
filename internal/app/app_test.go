@@ -24,17 +24,21 @@ func testConfig(t *testing.T) *config.Config {
 	t.Helper()
 	dir := t.TempDir()
 	return &config.Config{
-		Addr:               ":0",
-		DataDir:            dir,
-		DBPath:             filepath.Join(dir, "vault-sync.db"),
-		BlobDir:            filepath.Join(dir, "blobs"),
-		MaxBlobSize:        1 << 20,
-		MaxRequestBodySize: 1 << 20,
-		MaxOpsPerPost:      100,
-		DefaultPullLimit:   500,
-		MaxPullLimit:       2000,
-		SessionTTL:         time.Hour,
-		AllowRegistration:  true,
+		Addr:                ":0",
+		DataDir:             dir,
+		DBPath:              filepath.Join(dir, "vault-sync.db"),
+		BlobDir:             filepath.Join(dir, "blobs"),
+		MaxBlobSize:         1 << 20,
+		MaxRequestBodySize:  1 << 20,
+		MaxOpsPerPost:       100,
+		DefaultPullLimit:    500,
+		MaxPullLimit:        2000,
+		SessionTTL:          time.Hour,
+		AllowRegistration:   true,
+		LoginMaxAttempts:    10,
+		LoginWindow:         5 * time.Minute,
+		RegisterMaxAttempts: 20,
+		RegisterWindow:      time.Hour,
 	}
 }
 

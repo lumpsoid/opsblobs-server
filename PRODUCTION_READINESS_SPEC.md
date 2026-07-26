@@ -228,7 +228,7 @@ func recoverPanic(log *slog.Logger, next http.Handler) http.Handler {
 
 ## P2 — No brute-force protection on `POST /login`
 
-**Category:** security. **Status:** TODO.
+**Category:** security. **Status:** DONE.
 
 ### Current state
 
@@ -344,6 +344,95 @@ to a new rule.
 - The 429 response body/flash text does not distinguish "bad password" from
   "rate limited" from "unknown username" in a way that leaks which.
 - No new `go.mod` dependency.
+
+### Outcome (applied)
+
+- `internal/domain/login.go` (new): `LoginThrottleBounds{MaxAttempts, Window}`
+  and `DecideLoginAttempt(failuresInWindow int, b LoginThrottleBounds) error`
+  — pure, generic over the throttle key so the same function guards both
+  `POST /login` (keyed by username and by IP) and `POST /register` (keyed by
+  IP only), each with its own bounds. `ErrTooManyAttempts` was added to the
+  existing central `internal/domain/errors.go` (matching this codebase's
+  convention of one error home, not `login.go`, despite the spec's inline
+  illustrative snippet).
+- `internal/domain/ports.go`: new narrow port `LoginAttemptTracker` —
+  `Failures(key string) int`, `RecordFailure(key string)`, `Reset(key
+  string)` — exactly as specified.
+- `internal/store/login_throttle.go` (new): `LoginThrottle`, a small
+  standalone type (not a method set on `*Store`, per the spec's "either is
+  fine") implementing `domain.LoginAttemptTracker` — an in-memory,
+  mutex-guarded, fixed-window counter keyed by an arbitrary string. Each
+  window's expiry is swept lazily on `Failures`/`RecordFailure` (no
+  background goroutine). A `now func() time.Time` field (defaulting to
+  `time.Now`) makes the window-expiry behavior deterministically testable
+  without real sleeps — exercised in the new white-box
+  `internal/store/login_throttle_test.go`.
+- `internal/config/config.go`: added `LoginMaxAttempts` (env
+  `SYNC_LOGIN_MAX_ATTEMPTS`, default `10`), `LoginWindow` (env
+  `SYNC_LOGIN_WINDOW_MINUTES`, default `5`), `RegisterMaxAttempts` (env
+  `SYNC_REGISTER_MAX_ATTEMPTS`, default `20`), `RegisterWindow` (env
+  `SYNC_REGISTER_WINDOW_MINUTES`, default `60`), and `TrustProxyHeaders` (env
+  `SYNC_TRUST_PROXY_HEADERS`, default `false`) — all validated in `Load`
+  alongside the existing bounds.
+- `internal/web/web.go`:
+  - `Deps`/`Web` gained two independent `domain.LoginAttemptTracker`
+    instances — `LoginAttempts` and `RegisterAttempts` — so the two features'
+    windows can never interact even though they share a port type.
+  - New `clientIP(r, trustProxy bool) string` helper: without proxy trust,
+    strips the port from `r.RemoteAddr`; with it, takes the first
+    `X-Forwarded-For` entry. Used to build the `"ip:"+addr` throttle key.
+  - `render` was split into `render` (200) and a new `renderStatus(w, page,
+    status, v)` so a throttled response can return `429` through the same
+    template path instead of the implicit `200` every other page uses.
+  - `handleLogin`: fetch → decide → effect. Before calling `Authenticate`, it
+    checks `Failures` for both `"user:"+username` and `"ip:"+addr` against
+    `DecideLoginAttempt`; either denial short-circuits to a `429` with the
+    same `deniedLoginFlash` text ("Invalid username or password.") used for
+    a genuine bad-credentials response — the wording is shared by design so
+    a client can't distinguish throttled from wrong-password from
+    unknown-username. A failed `Authenticate` records a failure on both
+    keys; a successful one resets both.
+  - `handleRegister`: per the confirmed decision to extend this pattern to
+    registration (IP-only, higher cap, lower priority — spec's "Decision
+    needed" #2), checks the IP key before any input validation, so a spam
+    script can't dodge the throttle by varying form fields. Any failure path
+    (invalid username/password, `CreateUser` error including
+    `ErrUserExists`) records a failure; success resets it.
+- `internal/app/app.go`: `Handler` now constructs two `store.NewLoginThrottle`
+  instances (one per `cfg.LoginWindow`, one per `cfg.RegisterWindow`) and
+  wires them into `web.Deps`.
+- **Decisions confirmed with the user** (both flagged "Decision needed" in
+  this spec): thresholds use the recommended defaults (`MaxAttempts=10` /
+  `Window=5m` for login); registration also got throttling, IP-only, using
+  the recommended `20`/`60m` default.
+- README: added `SYNC_LOGIN_MAX_ATTEMPTS`, `SYNC_LOGIN_WINDOW_MINUTES`,
+  `SYNC_REGISTER_MAX_ATTEMPTS`, `SYNC_REGISTER_WINDOW_MINUTES`, and
+  `SYNC_TRUST_PROXY_HEADERS` to the configuration table, including the
+  spoofing tradeoff for the last one.
+- Tests:
+  - `internal/domain/login_test.go` — `DecideLoginAttempt` under/at/over the
+    threshold, plain ints, no DB.
+  - `internal/store/login_throttle_test.go` — white-box (`package store`),
+    drives `LoginThrottle` directly with an injected clock: independent keys,
+    `Reset`, and window expiry followed by a fresh window.
+  - `internal/web/web_test.go` (new tests): `TestLoginBruteForceThrottle` (11
+    rapid failed logins for one username/IP → `429` on the 11th, and a
+    correct password is still denied while throttled),
+    `TestLoginSuccessResetsThrottle` (a successful login zeroes the counter
+    so a fresh run of failures isn't pre-loaded), `TestLoginDenialDoesNotLeakReason`
+    (bad password, unknown username, and rate-limited all render byte-identical
+    flash text), `TestRegisterIPThrottle` (21st registration attempt from one
+    IP in the window → `429`). Existing tests' `config.Config` literals
+    (`web_test.go`, `app_test.go`) were given explicit
+    `LoginMaxAttempts`/`LoginWindow`/`RegisterMaxAttempts`/`RegisterWindow`
+    values — without them the zero-value config denies every attempt
+    (`0 >= 0`), which would have broken every pre-existing login/register
+    flow in those suites.
+- No new `go.mod` dependency — `crypto/rand` wasn't even needed here; the
+  throttle only touches `sync`, `time`, and `net`/`net/http`/`strings`, all
+  stdlib.
+- `gofmt -l .` (empty), `go vet ./...`, `go build ./...`, and
+  `go test ./... -race` all pass.
 
 ---
 

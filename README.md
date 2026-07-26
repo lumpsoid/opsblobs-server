@@ -280,6 +280,11 @@ docker run -p 8080:8080 -v vault-sync-data:/data vault-sync-server
 | `SYNC_SESSION_TTL_HOURS` | `720` (30 days) | Web-UI login cookie lifetime. |
 | `SYNC_COOKIE_SECURE` | `false` | Mark the session cookie `Secure` (set `true` behind HTTPS). |
 | `SYNC_ALLOW_REGISTRATION` | `true` | Allow new accounts. Set `false` after creating yours to lock the server down. |
+| `SYNC_LOGIN_MAX_ATTEMPTS` | `10` | Failed `POST /login` attempts allowed per username (and, independently, per client IP) inside `SYNC_LOGIN_WINDOW_MINUTES` before a `429`. |
+| `SYNC_LOGIN_WINDOW_MINUTES` | `5` | Window for `SYNC_LOGIN_MAX_ATTEMPTS`. |
+| `SYNC_REGISTER_MAX_ATTEMPTS` | `20` | Failed `POST /register` attempts allowed per client IP inside `SYNC_REGISTER_WINDOW_MINUTES` before a `429`. |
+| `SYNC_REGISTER_WINDOW_MINUTES` | `60` | Window for `SYNC_REGISTER_MAX_ATTEMPTS`. |
+| `SYNC_TRUST_PROXY_HEADERS` | `false` | When `true`, the login/register throttles key the client IP from the first `X-Forwarded-For` entry instead of the raw socket address. Only set this if your reverse proxy (Caddy/nginx/Traefik) connects directly to this server and sets that header itself — otherwise a raw internet client can spoof it to frame another IP or dodge the per-IP limit entirely. |
 
 ---
 

@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"html/template"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
@@ -32,6 +34,11 @@ type Deps struct {
 	Vaults      domain.VaultLister
 	AdminVaults domain.AdminVaultLister
 	AdminDelete domain.AdminVaultDeleter
+	// LoginAttempts / RegisterAttempts are separate throttle instances (spec
+	// P2) — separate because they're configured with different windows and
+	// must never share a key namespace with each other.
+	LoginAttempts    domain.LoginAttemptTracker
+	RegisterAttempts domain.LoginAttemptTracker
 }
 
 // Web holds the dependencies for the account UI.
@@ -46,6 +53,9 @@ type Web struct {
 	vaults      domain.VaultLister
 	adminVaults domain.AdminVaultLister
 	adminDelete domain.AdminVaultDeleter
+
+	loginAttempts    domain.LoginAttemptTracker
+	registerAttempts domain.LoginAttemptTracker
 
 	tpl map[string]*template.Template
 }
@@ -70,7 +80,9 @@ func New(deps Deps, cfg *config.Config, log *slog.Logger) (*Web, error) {
 		Cfg: cfg, Log: log, tpl: tpl,
 		accounts: deps.Accounts, auth: deps.Auth, sessions: deps.Sessions,
 		tokens: deps.Tokens, vaults: deps.Vaults, adminVaults: deps.AdminVaults,
-		adminDelete: deps.AdminDelete,
+		adminDelete:      deps.AdminDelete,
+		loginAttempts:    deps.LoginAttempts,
+		registerAttempts: deps.RegisterAttempts,
 	}, nil
 }
 
@@ -106,6 +118,12 @@ type view struct {
 }
 
 func (web *Web) render(w http.ResponseWriter, page string, v view) {
+	web.renderStatus(w, page, http.StatusOK, v)
+}
+
+// renderStatus is render with an explicit status code, for responses (like a
+// throttled login) that need something other than a plain 200.
+func (web *Web) renderStatus(w http.ResponseWriter, page string, status int, v view) {
 	v.AllowRegistration = web.Cfg.AllowRegistration
 	t, ok := web.tpl[page]
 	if !ok {
@@ -113,6 +131,7 @@ func (web *Web) render(w http.ResponseWriter, page string, v view) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
 	if err := t.ExecuteTemplate(w, "layout", v); err != nil && web.Log != nil {
 		web.Log.Error("render template", "page", page, "err", err)
 	}
@@ -164,6 +183,30 @@ func (web *Web) clearSession(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
 }
 
+// clientIP resolves the address used to key the login/register throttles.
+// When trustProxy is false (the default), it uses the raw socket address —
+// correct when the reverse proxy connects directly and Go sees its own
+// address. When true, it trusts the first entry of X-Forwarded-For instead;
+// this must only be enabled behind an operator-controlled reverse proxy that
+// sets the header itself (config.Config.TrustProxyHeaders) — a raw internet
+// client could otherwise spoof it to frame another IP or dodge the per-IP
+// limit entirely.
+func clientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first := xff
+			if i := strings.IndexByte(xff, ','); i >= 0 {
+				first = xff[:i]
+			}
+			return strings.TrimSpace(first)
+		}
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
 func (web *Web) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -186,12 +229,38 @@ func (web *Web) handleLoginForm(w http.ResponseWriter, r *http.Request) {
 	web.render(w, "login", view{Title: "Log in"})
 }
 
+// deniedLoginFlash is shown for a bad password, an unknown username, and a
+// throttled attempt alike — the response must never reveal which of the
+// three actually happened (that distinction is itself enumeration surface).
+const deniedLoginFlash = "Invalid username or password."
+
 func (web *Web) handleLogin(w http.ResponseWriter, r *http.Request) {
-	user, err := web.auth.Authenticate(r.Context(), r.FormValue("username"), r.FormValue("password"))
-	if err != nil {
-		web.render(w, "login", view{Title: "Log in", Flash: "Invalid username or password.", FlashKind: "err"})
+	username := r.FormValue("username")
+	usernameKey := "user:" + username
+	ipKey := "ip:" + clientIP(r, web.Cfg.TrustProxyHeaders)
+	bounds := domain.LoginThrottleBounds{MaxAttempts: web.Cfg.LoginMaxAttempts, Window: web.Cfg.LoginWindow}
+
+	// Fetch → decide → effect (contract §3): check both throttle keys before
+	// ever calling Authenticate. Whichever key trips, the response is
+	// identical to a bad-credentials response — same flash text, same 429
+	// treated no differently in the body — so a client can't learn which key
+	// (or whether it was the throttle at all) blocked it.
+	usernameBlocked := domain.DecideLoginAttempt(web.loginAttempts.Failures(usernameKey), bounds) != nil
+	ipBlocked := domain.DecideLoginAttempt(web.loginAttempts.Failures(ipKey), bounds) != nil
+	if usernameBlocked || ipBlocked {
+		web.renderStatus(w, "login", http.StatusTooManyRequests, view{Title: "Log in", Flash: deniedLoginFlash, FlashKind: "err"})
 		return
 	}
+
+	user, err := web.auth.Authenticate(r.Context(), username, r.FormValue("password"))
+	if err != nil {
+		web.loginAttempts.RecordFailure(usernameKey)
+		web.loginAttempts.RecordFailure(ipKey)
+		web.render(w, "login", view{Title: "Log in", Flash: deniedLoginFlash, FlashKind: "err"})
+		return
+	}
+	web.loginAttempts.Reset(usernameKey)
+	web.loginAttempts.Reset(ipKey)
 	if err := web.setSession(w, r, user.ID); err != nil {
 		web.render(w, "login", view{Title: "Log in", Flash: "Could not start session.", FlashKind: "err"})
 		return
@@ -212,19 +281,34 @@ func (web *Web) handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
+
+	// IP-only throttle against automated account-creation spam — there's no
+	// account yet to key on by username. A blunter cap than login's, and
+	// checked before any input validation so a spam script can't dodge it by
+	// varying the form fields.
+	ipKey := "ip:" + clientIP(r, web.Cfg.TrustProxyHeaders)
+	bounds := domain.LoginThrottleBounds{MaxAttempts: web.Cfg.RegisterMaxAttempts, Window: web.Cfg.RegisterWindow}
+	if domain.DecideLoginAttempt(web.registerAttempts.Failures(ipKey), bounds) != nil {
+		web.renderStatus(w, "register", http.StatusTooManyRequests, view{Title: "Register", Flash: "Could not create account.", FlashKind: "err"})
+		return
+	}
+
 	username, err := domain.NewUsername(r.FormValue("username"))
 	if err != nil {
+		web.registerAttempts.RecordFailure(ipKey)
 		web.render(w, "register", view{Title: "Register", Flash: "Username is required.", FlashKind: "err"})
 		return
 	}
 	password, err := domain.NewPassword(r.FormValue("password"))
 	if err != nil {
+		web.registerAttempts.RecordFailure(ipKey)
 		msg := fmt.Sprintf("Password must be at least %d characters.", domain.MinPasswordLen)
 		web.render(w, "register", view{Title: "Register", Flash: msg, FlashKind: "err"})
 		return
 	}
 	user, err := web.accounts.CreateUser(r.Context(), username, password)
 	if err != nil {
+		web.registerAttempts.RecordFailure(ipKey)
 		msg := "Could not create account."
 		if errors.Is(err, domain.ErrUserExists) {
 			msg = "That username is taken."
@@ -232,6 +316,7 @@ func (web *Web) handleRegister(w http.ResponseWriter, r *http.Request) {
 		web.render(w, "register", view{Title: "Register", Flash: msg, FlashKind: "err"})
 		return
 	}
+	web.registerAttempts.Reset(ipKey)
 	if err := web.setSession(w, r, user.ID); err != nil {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return

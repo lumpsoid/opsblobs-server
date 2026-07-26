@@ -126,3 +126,19 @@ type AdminVaultLister interface {
 type AdminVaultDeleter interface {
 	DeleteVault(ctx context.Context, vaultID string) error
 }
+
+// LoginAttemptTracker counts recent failed attempts per throttle key (a
+// username, an IP address, or any other string the caller chooses), for
+// DecideLoginAttempt to judge against. It is process-local, in-memory state —
+// not persisted — mirroring the existing token last-used-at throttle in
+// internal/store. The same port backs both the login and registration
+// throttles; each gets its own instance so their windows never interact.
+type LoginAttemptTracker interface {
+	// Failures returns how many failed attempts are currently counted in the
+	// window for key.
+	Failures(key string) int
+	// RecordFailure records one failed attempt for key.
+	RecordFailure(key string)
+	// Reset clears key's failure count, called on a successful attempt.
+	Reset(key string)
+}
