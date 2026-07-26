@@ -9,10 +9,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"time"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
 	"github.com/lumpsoid/obsidian-sync-server/internal/httpapi"
+	"github.com/lumpsoid/obsidian-sync-server/internal/reqid"
 	"github.com/lumpsoid/obsidian-sync-server/internal/store"
 	"github.com/lumpsoid/obsidian-sync-server/internal/usecase"
 	"github.com/lumpsoid/obsidian-sync-server/internal/web"
@@ -61,7 +63,7 @@ func Handler(st *store.Store, cfg *config.Config, log *slog.Logger) (http.Handle
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	return logRequests(log, mux), nil
+	return withRequestID(logRequests(log, recoverPanic(log, mux))), nil
 }
 
 // logRequests is a tiny access log; it deliberately records only method, path,
@@ -73,9 +75,50 @@ func logRequests(log *slog.Logger, next http.Handler) http.Handler {
 		next.ServeHTTP(sw, r)
 		if log != nil {
 			log.Info("req",
+				"req_id", reqid.FromContext(r.Context()),
 				"method", r.Method, "path", r.URL.Path,
 				"status", sw.status, "dur_ms", time.Since(start).Milliseconds())
 		}
+	})
+}
+
+// withRequestID generates a short opaque ID per request, stores it on the
+// request context (read downstream via reqid.FromContext, including across
+// the internal/httpapi package boundary), and echoes it as X-Request-Id so a
+// client can quote it in a bug report.
+func withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := reqid.New()
+		w.Header().Set("X-Request-Id", id)
+		next.ServeHTTP(w, r.WithContext(reqid.WithContext(r.Context(), id)))
+	})
+}
+
+// recoverPanic converts a panicking handler into a logged 500 instead of a
+// silently-closed connection. It sits inside logRequests (so the access log
+// still records the eventual 500) but outside every business handler.
+func recoverPanic(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			rec := recover()
+			if rec == nil {
+				return
+			}
+			if log != nil {
+				log.Error("panic", "req_id", reqid.FromContext(r.Context()),
+					"path", r.URL.Path, "panic", rec, "stack", string(debug.Stack()))
+			}
+			// A response already partially written (e.g. mid-stream GET
+			// /blobs/{hash}) can't be un-written — only send the 500 if
+			// nothing was sent yet.
+			if sw, ok := w.(*statusWriter); ok && sw.wroteHeader {
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"internal error"}`))
+		}()
+		next.ServeHTTP(w, r)
 	})
 }
 

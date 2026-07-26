@@ -1,0 +1,1120 @@
+# Production Readiness Spec
+
+> **Status:** TODO — nothing in this document has been applied yet. This is a
+> step-by-step execution plan for the next work session(s), written the same
+> way as `BUSINESS_LOGIC_AUDIT.md`: each item is self-contained (current state,
+> why it matters, target shape, acceptance criteria) so it can be picked up and
+> executed independently, in the given order. Mark each `Status:` line `DONE`
+> and append an `### Outcome (applied)` subsection (mirroring the audit doc)
+> as items are completed, so this file stays the durable record.
+
+## Why this document exists
+
+The server's business-logic architecture is already solid —
+`BUSINESS_LOGIC_AUDIT.md` (F1–F8, all applied) put a real domain layer, narrow
+ports, and value objects in place. That audit did **not** cover
+production-operational concerns: what happens when this thing is actually
+deployed and taking traffic from the internet. This spec covers that gap.
+
+**Deployment context this spec assumes** (confirmed with the user driving this
+work): the server will be **exposed directly to the public internet**,
+self-hosted, single-node, behind a TLS-terminating reverse proxy (per the
+README's existing guidance). That framing is why login brute-force protection
+and security headers are in scope and prioritized — a home-network-only or
+VPN-only deployment would de-prioritize those two.
+
+Three focus areas were chosen: **security hardening**, **observability**, and
+**ops/deployability**. Items below are tagged accordingly. A few are flagged
+**Decision needed** — pick a default before/while implementing; a recommended
+default is given so the next agent isn't blocked, but the user should confirm.
+
+## House style to follow (read this before writing code)
+
+This codebase has an explicit architectural contract (see
+`BUSINESS_LOGIC_AUDIT.md`'s vocabulary recap) that the next agent should keep
+following for any new business rule:
+
+- **Plumbing vs. decision.** A limit, threshold, or eligibility rule is a
+  *decision* — it belongs in `internal/domain`, named, injected via
+  `internal/config`. Shells (`internal/httpapi`, `internal/web`) only fetch,
+  call down into the domain for the verdict, and map the verdict to an
+  HTTP/UI outcome. See `domain.ResolvePullWindow` / `domain.CheckBatchSize` for
+  the established pattern.
+- **Parse, don't validate.** Smart constructors for value objects
+  (`domain.Username`, `domain.BlobHash`, etc.) — valid by construction, never
+  re-checked downstream.
+- **Narrow, capability-named ports** in `internal/domain/ports.go`, wired at
+  the composition root (`cmd/server/main.go` / `internal/app/app.go`). Don't
+  add methods to a fat interface; add a new narrow one.
+- **No new dependencies without a reason.** The stack is deliberately
+  stdlib-only plus `modernc.org/sqlite` and `golang.org/x/crypto/bcrypt`. Every
+  item below is written to need **zero new `go.mod` entries** — prefer
+  `crypto/rand`, `expvar`-style hand-rolled counters, stdlib `net/http`,
+  etc. If an item turns out to genuinely need a new dependency, say so
+  explicitly rather than silently adding one.
+- **Testable with plain values.** Anything in `internal/domain` should be
+  unit-tested with no DB, no mocks, no HTTP — matching every existing
+  `*_test.go` in that package.
+
+## Recommended execution order
+
+1. **P1** (panic recovery + request ID) first — every later item's logging
+   references the request ID, and a bug in any of P2–P6 shouldn't be able to
+   take the process down mid-refactor.
+2. **P2, P3** — the two real security gaps (brute force, timing leak) given the
+   public-internet exposure. Do these before anything else user-facing.
+3. **P4** — security headers (small, mechanical, no design decisions left open
+   once P1–P3 land).
+4. **P5, P6** — observability (health check honesty, metrics) — cheap once P1
+   exists (P6 reuses the request-log middleware's hook point).
+5. **P7** — CI, so every subsequent change from here on is machine-checked.
+6. **P8, P9** — version stamping and LICENSE — small, unblock a real "release."
+7. **P10, P11, P12** — deployment artifacts, backups, and the disk-growth
+   caveat — the operational paperwork that makes this a documented, supportable
+   release rather than just a hardened binary.
+
+---
+
+## P1 — No panic recovery or request correlation ID
+
+**Category:** security + observability (foundation for everything after it).
+**Status:** DONE.
+
+### Current state
+
+`internal/app/app.go:69-80` (`logRequests`) is the only middleware. There is no
+`recover()` anywhere in the handler chain. Go's `net/http` server *does*
+recover a panicking handler goroutine internally (`net/http.(*conn).serve`),
+but it: logs a raw stack trace to whatever `os.Stderr`-ish writer the
+`http.Server` uses (not through `log/slog`, so it bypasses the structured log
+pipeline entirely) and then **closes the connection with no HTTP response** —
+the client sees a bare connection reset, not a `500` with a JSON error body
+matching the API's own error shape (`{"error": "..."}`, see
+`httpapi.writeError`).
+
+There is also no per-request correlation ID. `a.internalError` (`api.go:577`)
+logs `op` + `err` but nothing that lets you grep one client's request across
+multiple log lines, or hand a client an ID to quote when they report "sync
+failed at 14:32."
+
+### Why it matters
+
+- A public-internet-facing server **will** get malformed/adversarial input.
+  When (not if) something panics, today's behavior is an abrupt connection
+  reset with a stack trace that never reaches structured logs/log
+  aggregation — the worst possible production debugging experience.
+- Every later observability item (P6 metrics, P5 health) benefits from a
+  single middleware seam that already exists and already has a request ID to
+  tag things with.
+
+### Target shape
+
+Add two middleware layers in `internal/app/app.go`, composed around the mux
+(innermost to outermost: `mux` → `recoverPanic` → `logRequests` →
+`withRequestID`, so the ID is available to both):
+
+```go
+// withRequestID generates a short opaque ID per request (crypto/rand, no new
+// dependency — same primitive already used by store.randomToken), stores it on
+// the request context, and echoes it as X-Request-Id so a client can quote it
+// in a bug report.
+func withRequestID(next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        id := newRequestID() // 8 random bytes, hex — collision-cheap, human-sized
+        w.Header().Set("X-Request-Id", id)
+        next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), reqIDKey{}, id)))
+    })
+}
+
+// recoverPanic converts a panicking handler into a logged 500 instead of a
+// silently-closed connection. It must sit inside logRequests (so the access
+// log still records the eventual 500) but outside every business handler.
+func recoverPanic(log *slog.Logger, next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        defer func() {
+            if rec := recover(); rec != nil {
+                if log != nil {
+                    log.Error("panic", "req_id", requestID(r.Context()),
+                        "path", r.URL.Path, "panic", rec, "stack", string(debug.Stack()))
+                }
+                // Best-effort: only write a response if nothing was sent yet.
+                w.Header().Set("Content-Type", "application/json")
+                w.WriteHeader(http.StatusInternalServerError)
+                _, _ = w.Write([]byte(`{"error":"internal error"}`))
+            }
+        }()
+        next.ServeHTTP(w, r)
+    })
+}
+```
+
+- Add `req_id` to every log line in `logRequests` and to `a.internalError`
+  (thread the request's context through, or accept `req_id` as an explicit
+  param — either is fine, pick whichever reads cleaner at the call sites).
+- `internal/httpapi` and `internal/web` errors don't need to change shape;
+  only the logging call sites gain a `req_id` field.
+- A response already partially written (e.g. mid-stream `GET /blobs/{hash}`)
+  can't be un-written — the recover handler should not attempt
+  `WriteHeader` in that case (Go's `http.ResponseWriter` doesn't expose
+  "have I written yet" directly; reuse the existing `statusWriter` from
+  `app.go:82-101` — check `wroteHeader` before writing the 500).
+
+### Acceptance criteria
+
+- A handler that panics returns a `500` JSON body (not a connection reset),
+  and the panic + stack trace appears once in the structured log with a
+  `req_id`.
+- Every access-log line (`logRequests`) and every `internalError` log line
+  carries the same `req_id` for a given request.
+- No new `go.mod` dependency (uses `crypto/rand`, `runtime/debug`, stdlib
+  `context`).
+- Unit/integration test: a handler wired to panic (test-only route, or a
+  fake port that panics) returns `500` with a valid JSON error body instead of
+  a broken connection — add this to `internal/app/app_test.go`.
+
+### Outcome (applied)
+
+- New package `internal/reqid` (`reqid.go` + `reqid_test.go`): a tiny,
+  dependency-free context carrier for the per-request ID —
+  `reqid.New()` (8 random bytes via `crypto/rand`, hex-encoded),
+  `reqid.WithContext`, `reqid.FromContext`. Pulled out of `internal/app`
+  into its own leaf package (rather than an unexported context key living in
+  `internal/app`) specifically so `internal/httpapi.internalError` can read
+  the same ID without `internal/httpapi` importing `internal/app` (which
+  would invert the existing dependency direction — `app` is the composition
+  root that imports `httpapi`, not the reverse).
+- `internal/app/app.go`:
+  - Added `withRequestID` middleware — generates the ID, sets
+    `X-Request-Id` on the response, stores it on the request context via
+    `reqid.WithContext`.
+  - Added `recoverPanic(log, next)` middleware — recovers a panicking
+    handler, logs `"panic"` with `req_id`, `path`, `panic`, and `stack`
+    (`runtime/debug.Stack()`), and writes a `500` with body
+    `{"error":"internal error"}` **only if** the existing `statusWriter`
+    (`app.go:125-144`, unchanged) shows nothing was written yet — a
+    mid-stream panic (e.g. `GET /blobs/{hash}`) is left alone rather than
+    attempting an invalid second `WriteHeader`.
+  - `Handler()` now composes `withRequestID(logRequests(log,
+    recoverPanic(log, mux)))` — exactly the innermost-to-outermost order the
+    spec's target shape specified.
+  - `logRequests` gained a `req_id` field (via `reqid.FromContext(r.Context())`)
+    on every access-log line.
+- `internal/httpapi/api.go`: `internalError` now takes `r *http.Request` (all
+  call sites already had `r` in scope) and logs `req_id` via
+  `reqid.FromContext(r.Context())`; the JSON error response shape is
+  unchanged. All 12 call sites updated.
+- `internal/web` was intentionally left untouched — the spec's target shape
+  and acceptance criteria only named `logRequests` and `a.internalError`
+  (`internal/httpapi`); adding `req_id` to `web.Log.Error` call sites would
+  have been scope creep beyond what P1 asked for.
+- Tests:
+  - `internal/reqid/reqid_test.go` — plain-value roundtrip/uniqueness tests
+    for the context carrier.
+  - `internal/app/middleware_test.go` (new file, `package app` — a white-box
+    test alongside the existing black-box `app_test.go`, needed because
+    `recoverPanic`/`logRequests`/`withRequestID` are unexported): drives the
+    exact production middleware composition against a handler that panics,
+    asserting a `500` with a valid `{"error": "..."}` JSON body, a matching
+    `req_id` on both the panic log line and the access log line, and an
+    echoed `X-Request-Id` header; a second test confirms no second
+    `WriteHeader` is attempted once headers were already sent; a third is a
+    non-panicking control.
+- No new `go.mod` dependency — `crypto/rand`, `runtime/debug`, and
+  `context` are all stdlib.
+- `gofmt -l .` (empty), `go vet ./...`, `go build ./...`, and
+  `go test ./... -race` all pass.
+
+---
+
+## P2 — No brute-force protection on `POST /login`
+
+**Category:** security. **Status:** TODO.
+
+### Current state
+
+`internal/web/web.go:189-200` (`handleLogin`) calls
+`web.auth.Authenticate(...)` on every request with no attempt counting, no
+lockout, and no delay beyond bcrypt's own cost factor. There's no other
+gate — no CAPTCHA, no proxy-level limiter is assumed or documented. This is a
+public-internet-facing login form with only bcrypt's ~100ms-ish cost as
+friction; a password-spraying script gets essentially unlimited guesses.
+
+### Why it matters
+
+Exposure was confirmed as "public internet, self-hosted." Account takeover
+here is a full compromise: whoever's password is guessed gets that account's
+vault(s), and every device token minted from the dashboard.
+
+### Target shape
+
+Follow the existing "fetch → decide → effect" shape used for session expiry
+(`web.currentUser`, `internal/web/web.go:123-141`, itself following F6 in the
+audit doc) and for the existing in-memory throttle precedent in
+`internal/store/store.go:64-77` (`lastUsedAtMu` / `claimLastUsedStamp`) —
+i.e., this is not a new pattern for this codebase, just the same shape applied
+to a new rule.
+
+1. **Domain (decision, pure, unit-tested with plain values):**
+   `internal/domain/login.go`
+   ```go
+   type LoginThrottleBounds struct {
+       MaxAttempts int           // e.g. 10
+       Window      time.Duration // e.g. 5 * time.Minute
+   }
+
+   var ErrTooManyAttempts = errors.New("too many login attempts")
+
+   // DecideLoginAttempt is pure: given how many failed attempts already
+   // landed inside the current window, does this attempt proceed?
+   func DecideLoginAttempt(failuresInWindow int, b LoginThrottleBounds) error {
+       if failuresInWindow >= b.MaxAttempts {
+           return ErrTooManyAttempts
+       }
+       return nil
+   }
+   ```
+2. **Infra (state, narrow port):** a small in-memory sliding-window (or
+   fixed-window — fixed is simpler and fine here) counter keyed by
+   `username` **and** by remote IP (key both independently so an attacker
+   can't dodge the limit by rotating IPs against one username, or spray many
+   usernames from one IP — apply whichever of the two limits triggers
+   first). This can live directly on `*store.Store` next to
+   `lastUsedAt`/`lastUsedMu` (same pattern, new fields), or as its own tiny
+   struct — either is fine; keep it in `internal/store` since it's
+   process-local state, not persisted, mirroring the existing token-throttle.
+   New port in `internal/domain/ports.go`:
+   ```go
+   type LoginAttemptTracker interface {
+       // Failures returns how many failed attempts are currently counted in
+       // the window for key (username or "ip:"+addr).
+       Failures(key string) int
+       RecordFailure(key string)
+       Reset(key string) // called on successful login
+   }
+   ```
+3. **Config:** `internal/config.Config` gains `LoginMaxAttempts int` (env
+   `SYNC_LOGIN_MAX_ATTEMPTS`, default `10`) and `LoginWindow time.Duration`
+   (env `SYNC_LOGIN_WINDOW_MINUTES`, default `5`), validated at `Load` like
+   every other bound in that file.
+4. **Shell (`web.handleLogin`):** before calling `Authenticate`, fetch
+   failures for both the username key and the IP key (plumbing), call
+   `domain.DecideLoginAttempt` for each (decision), and if either denies,
+   respond `429` with the same generic flash copy used for bad credentials
+   (**do not** reveal *which* key tripped, or the remaining-attempts count —
+   that itself is enumeration surface). On successful `Authenticate`, call
+   `Reset` for both keys (effect). On failed `Authenticate`, call
+   `RecordFailure` for both keys.
+   - Getting the client IP: `r.RemoteAddr` is only correct if the reverse
+     proxy is trusted and forwards the real client IP via a header (commonly
+     `X-Forwarded-For`). Since this server sits behind an
+     operator-controlled proxy (README already assumes Caddy/nginx/Traefik),
+     add a config flag rather than trusting `X-Forwarded-For`
+     unconditionally from the open internet (a raw client could otherwise
+     spoof it to frame another IP or evade the per-IP limit entirely):
+     `SYNC_TRUST_PROXY_HEADERS` (default `false`). When `false`, use
+     `r.RemoteAddr` as-is (correct when the proxy connects directly and Go
+     sees its socket address). When `true`, take the **first** entry of
+     `X-Forwarded-For` (or a dedicated `real-ip` header if the reverse proxy
+     config in P10 standardizes on one — keep the two consistent). Document
+     the tradeoff in the config table (README) so an operator not using a
+     proxy doesn't accidentally trust a spoofable header.
+5. **Memory bound:** the tracker's key set grows with distinct
+   usernames/IPs seen; sweep expired windows lazily (on `Failures`/
+   `RecordFailure` calls, drop entries older than `Window`) rather than
+   adding a background goroutine — keeps this dependency-free and simple for
+   a single-node deployment.
+
+### Decision needed (recommended default given)
+
+- Exact thresholds (`MaxAttempts=10` / `Window=5m` suggested above) — tune to
+  taste; not a correctness issue either way.
+- Whether registration (`POST /register`) also needs throttling. Recommended:
+  **yes, same mechanism, higher threshold** (e.g. 20/hour by IP only — there's
+  no "username" to key on for a not-yet-existing account) to blunt automated
+  account-creation spam, especially since `SYNC_ALLOW_REGISTRATION` defaults
+  to `true`. Lower priority than the login path; fold in if time allows.
+
+### Acceptance criteria
+
+- `domain.DecideLoginAttempt` is unit-tested (under/at/over threshold) with
+  plain ints, no DB.
+- 11 rapid failed logins for the same username from the same source get a
+  `429` on the 11th (with default config); a successful login resets the
+  counter.
+- The 429 response body/flash text does not distinguish "bad password" from
+  "rate limited" from "unknown username" in a way that leaks which.
+- No new `go.mod` dependency.
+
+---
+
+## P3 — Username-enumeration timing side channel in `Authenticate`
+
+**Category:** security. **Status:** TODO.
+
+### Current state
+
+`internal/store/accounts.go:46-62`:
+```go
+err := s.db.QueryRowContext(ctx, `SELECT id, password_hash FROM users WHERE username = ?`, ...)
+if errors.Is(err, sql.ErrNoRows) {
+    return nil, ErrNoUser        // <-- returns immediately, no bcrypt call
+}
+...
+if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
+    return nil, ErrBadPassword
+}
+```
+The web layer already does the right thing at the *messaging* level
+(`handleLogin` shows the same generic "Invalid username or password." for
+both `ErrNoUser` and `ErrBadPassword`) — but the **timing** still differs: an
+unknown username returns in one DB round-trip with no bcrypt call (~sub-ms),
+while a known username with a wrong password pays bcrypt's full cost
+(~50–150ms depending on `bcrypt.DefaultCost`). That timing gap is externally
+observable and lets an attacker enumerate valid usernames even though the
+response bodies are identical.
+
+### Why it matters
+
+Combined with P2's per-username lockout, an attacker who can enumerate valid
+usernames gets a target list for credential-stuffing/spraying, and knowing an
+account exists is itself useful for social engineering. This is a small,
+well-understood fix.
+
+### Target shape
+
+Always pay the bcrypt cost, even for an unknown username, by comparing
+against a fixed dummy hash when the user lookup misses:
+
+```go
+// a bcrypt hash of a fixed, unused placeholder — generated once, hardcoded.
+// Its plaintext is irrelevant; it exists only so CompareHashAndPassword always
+// runs, keeping unknown-username and wrong-password paths time-similar.
+const dummyBcryptHash = "$2a$10$............................................" // generate with bcrypt.GenerateFromPassword
+
+func (s *Store) Authenticate(ctx context.Context, username, password string) (*User, error) {
+    var id int64
+    var hash string
+    err := s.db.QueryRowContext(ctx, `SELECT id, password_hash FROM users WHERE username = ?`,
+        strings.TrimSpace(username)).Scan(&id, &hash)
+    known := true
+    if errors.Is(err, sql.ErrNoRows) {
+        known = false
+        hash = dummyBcryptHash
+    } else if err != nil {
+        return nil, err
+    }
+    if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil || !known {
+        return nil, ErrBadPassword // note: no longer distinguishes ErrNoUser here
+    }
+    return &User{ID: id, Username: username}, nil
+}
+```
+
+- This **changes the returned error** for an unknown username from `ErrNoUser`
+  to `ErrBadPassword`. Check every caller: `handleLogin` already treats both
+  identically (generic flash), so this should be a no-op for behavior. Grep
+  for `ErrNoUser` to confirm nothing else branches on it distinctly (the `seed`
+  CLI subcommand and any admin path use a *different* lookup, not
+  `Authenticate` — verify).
+  - Consider whether `ErrNoUser` stays a meaningful exported error at all
+    after this change (it's still used elsewhere, e.g. `PromoteToAdmin`) —
+    don't remove it globally, just stop returning it from `Authenticate`.
+- Perfect timing-attack immunity isn't the bar here (DB query time, cache
+  state, GC pauses all add noise) — closing the *structural* gap (bcrypt vs.
+  no bcrypt) removes the dominant, easily-measured signal, which is the
+  standard mitigation for this class of issue.
+
+### Acceptance criteria
+
+- `Authenticate("nonexistent-user", "anything")` and
+  `Authenticate("realuser", "wrongpassword")` both invoke
+  `bcrypt.CompareHashAndPassword` (verifiable by a benchmark/timing test
+  showing comparable latency, or simply by code inspection since the branch
+  structure now guarantees it).
+- Existing `internal/store` account tests and `internal/web` login-flow tests
+  pass unchanged (generic error message behavior is preserved).
+
+---
+
+## P4 — No security response headers on the web UI
+
+**Category:** security. **Status:** TODO.
+
+### Current state
+
+`internal/web/web.go:108-119` (`render`) sets only `Content-Type`. No
+`X-Content-Type-Options`, `X-Frame-Options`/`frame-ancestors`,
+`Referrer-Policy`, `Content-Security-Policy`, or `Strict-Transport-Security`
+anywhere. The templates (`internal/web/templates/*.html`) have **no
+`<script>` tags anywhere** (confirmed by grep) — only an inline `<style>`
+block in `layout.html:7-33` and three inline `style="..."` attributes
+(`layout.html:39-41`, `admin.html:34`). This matters because it means a very
+strict CSP is possible with only one small trade-off (below).
+
+### Why it matters
+
+- `internal/httpapi` already returns machine-consumed JSON/binary, so
+  headers matter less there, but the web UI is a login form + session-cookie
+  surface reachable from any browser on the public internet — exactly the
+  surface these headers protect (clickjacking via framing, MIME-sniffing,
+  referrer leakage of the vault dashboard URL to third-party links, and — in
+  the event of any future template-escaping bug — script execution).
+- Defense in depth: `html/template` (already used, not `text/template`) auto-
+  escapes, so XSS shouldn't be possible today, but a strict CSP is a second
+  layer that costs nothing here since there's no JS to break.
+
+### Target shape
+
+Add the headers in the same `recoverPanic`/`logRequests`-style middleware
+chain from P1, or as a small dedicated `securityHeaders` middleware wrapping
+just the `webUI` sub-mux (headers like CSP are meaningless on binary blob
+responses, so scope it to the web UI's routes, not the whole mux — see
+`internal/app/app.go:57-59` where `api` and `webUI` are registered onto the
+same `mux`; either split them onto two `http.ServeMux`s under one root
+handler, or check `strings.HasPrefix(r.URL.Path, "/v1/")` to skip API
+requests — pick whichever is less invasive to the existing routing).
+
+```go
+func securityHeaders(next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        h := w.Header()
+        h.Set("X-Content-Type-Options", "nosniff")
+        h.Set("Referrer-Policy", "no-referrer")
+        h.Set("Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; "+
+                "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        next.ServeHTTP(w, r)
+    })
+}
+```
+
+- `default-src 'none'` + no `script-src` override means scripts are blocked
+  outright (there are none today, and this makes that a *guarantee*, not an
+  accident).
+- `style-src 'unsafe-inline'` is required because of the inline `<style>`
+  block and the 3 inline `style=` attributes. **Optional cleanup** (not
+  blocking): move `layout.html`'s inline `<style>` block to a
+  `//go:embed`-served static `.css` file and delete the 3 inline `style=`
+  attributes (replace with utility classes) — then `style-src 'self'` works
+  and `'unsafe-inline'` can be dropped entirely for a marginally tighter CSP.
+  Only worth doing if convenient; the inline-style version is still a
+  significant improvement over no CSP at all.
+- `frame-ancestors 'none'` covers what `X-Frame-Options: DENY` used to do
+  (modern browsers prefer the CSP directive; setting both is harmless
+  belt-and-suspenders if you want it, but not necessary).
+- **`Strict-Transport-Security`**: only meaningful once the server is
+  actually behind TLS. Gate it on the existing `Cfg.CookieSecure` flag (which
+  already means "we're behind HTTPS," per its doc comment) — e.g.
+  `if web.Cfg.CookieSecure { h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains") }`.
+  Don't send HSTS over plain HTTP (it's meaningless/harmless there, but
+  sending it conditionally keeps the code honest about what guarantee it's
+  actually making).
+
+### Acceptance criteria
+
+- Every web-UI response (`/login`, `/register`, `/dashboard`, `/admin`, etc.)
+  carries `X-Content-Type-Options`, `Referrer-Policy`, and
+  `Content-Security-Policy`.
+- `Strict-Transport-Security` appears only when `SYNC_COOKIE_SECURE=true`.
+- `/v1/...` API responses and `/healthz` are unaffected (or, if the simpler
+  whole-mux approach is chosen instead, confirm the CSP doesn't break any
+  client behavior — it shouldn't, since API clients don't interpret CSP, but
+  keep the header scoped to HTML responses to avoid confusion in later
+  debugging).
+- Manual check: log in through a browser, open dev tools, confirm no CSP
+  console errors and the page still renders/functions (forms submit, admin
+  link visible for an admin user, logout works).
+
+---
+
+## P5 — `/healthz` doesn't check anything
+
+**Category:** observability. **Status:** TODO.
+
+### Current state
+
+`internal/app/app.go:60-63`:
+```go
+mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+    w.WriteHeader(http.StatusOK)
+    _, _ = w.Write([]byte("ok"))
+})
+```
+Always `200`, unconditionally — it proves the HTTP listener is up, nothing
+about whether the SQLite DB is actually reachable/writable.
+
+### Why it matters
+
+Once P10 adds a Docker healthcheck / systemd watchdog / reverse-proxy
+upstream check, they're only useful if `/healthz` can actually go unhealthy.
+A wedged DB (disk full, corrupted WAL, permissions issue after a bad deploy)
+today still reports `200 ok` forever while every real request 500s.
+
+### Target shape
+
+Give the store a cheap liveness probe and call it from the handler:
+
+```go
+// internal/store/store.go
+func (s *Store) Ping(ctx context.Context) error {
+    return s.db.PingContext(ctx)
+}
+```
+Add `Ping` to a narrow new port, e.g. `domain.HealthChecker`, and wire it into
+`app.Handler` (it already has `st` in scope at `internal/app/app.go:41`, no
+new field needed on `API`/`Web`):
+
+```go
+mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+    ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+    defer cancel()
+    if err := st.Ping(ctx); err != nil {
+        if log != nil {
+            log.Error("healthz db ping failed", "err", err)
+        }
+        w.WriteHeader(http.StatusServiceUnavailable)
+        _, _ = w.Write([]byte("db unavailable"))
+        return
+    }
+    w.WriteHeader(http.StatusOK)
+    _, _ = w.Write([]byte("ok"))
+})
+```
+
+- Keep it a single combined liveness+readiness check — this is a single-node
+  deployment with no separate "starting up but not ready" phase worth
+  modeling, so don't over-engineer two endpoints.
+
+### Acceptance criteria
+
+- `/healthz` returns `503` (not `200`) when the DB is unreachable (test by
+  closing the store's underlying file/permissions in a test, or by injecting
+  a fake `Ping` that errors).
+- Normal operation: `/healthz` still returns `200 ok` exactly as before —
+  existing integration harnesses that poll `/healthz` to detect "server is
+  up" (see `[[client-repo-location]]`-style integration tests in the sibling
+  client repo, and any Docker/CI healthcheck added in P7/P10) keep working
+  unchanged.
+
+---
+
+## P6 — No metrics
+
+**Category:** observability. **Status:** TODO.
+
+### Current state
+
+The only production telemetry today is the per-request structured log line
+from `logRequests` (`internal/app/app.go:69-80`). There's no aggregate view
+(request rate, error rate, latency distribution, blob bytes in/out) without
+grepping/parsing logs.
+
+### Why it matters
+
+For a self-hosted, single-operator service, "aggregate this from logs" is a
+real operational burden. A scrape-able metrics endpoint is the standard way
+an operator wires up alerting (e.g. "5xx rate spiked," "p99 latency jumped
+after last deploy") without needing a log pipeline.
+
+### Target shape
+
+A minimal, **dependency-free** Prometheus-text-format `/metrics` endpoint —
+Prometheus's exposition format is plain text and simple enough to hand-roll
+for a handful of counters/histograms without pulling in
+`github.com/prometheus/client_golang` (consistent with the "no framework"
+house style). If the next agent judges the hand-rolled version too fiddly
+once started, adding `client_golang` as the **one** new dependency for this
+item is a reasonable fallback — call it out explicitly rather than silently
+deciding either way.
+
+Minimum useful surface:
+- `http_requests_total{method,path_group,status}` (counter) — `path_group`
+  should collapse `/v1/vaults/{vaultId}/...` to a template like
+  `vaults_ops`, `vaults_blobs`, etc. rather than one series per literal
+  vaultId (unbounded cardinality on a public server is a real risk — do not
+  use the raw path or raw vaultId as a label).
+  Use `r.Pattern`, the pattern **set by `http.ServeMux` on the matched
+  route in Go 1.22+'s method+wildcard routing** (already used for
+  `GET /v1/vaults/{vaultId}/ops` etc. per `internal/httpapi/api.go:36-45`)
+  — this is exactly the low-cardinality label you want, and it's already
+  present on `*http.Request` after routing, no new bookkeeping needed.
+- `http_request_duration_seconds{method,path_group}` (histogram or at least
+  a summary — even a fixed-bucket histogram hand-rolled with a few
+  `atomic.Int64` counters per bucket is fine for a single-node server).
+- `blob_bytes_written_total` / `blob_bytes_read_total` (counters) — hook into
+  `BlobStore.WriteBlob(From)`/`ReadBlob(s)`/`OpenBlob` call sites, or
+  simpler: derive from response `Content-Length` in the same middleware that
+  already wraps every response (`statusWriter` in `app.go:82-101` already
+  tracks status; extend it to track bytes written too, which gets you total
+  response bytes per route for free without touching the store layer).
+- `panics_total` (counter) — increment inside the P1 `recoverPanic` handler.
+
+Implementation sketch (all stdlib, `sync/atomic` for counters):
+```go
+// internal/app/metrics.go
+type metrics struct {
+    requests sync.Map // key: method+"|"+pathGroup+"|"+status -> *atomic.Int64
+    // ... duration buckets, byte counters similarly
+}
+func (m *metrics) WriteText(w io.Writer) { /* emit Prometheus text format */ }
+mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+    w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+    m.WriteText(w)
+})
+```
+- **Decide whether `/metrics` needs auth.** Recommended: gate it behind a
+  separate bearer secret (`SYNC_METRICS_TOKEN`, optional — if unset, `/metrics`
+  is open) or, simpler for a single-node self-hosted box, just tell operators
+  in the README to not expose `/metrics` through the public reverse-proxy
+  vhost (bind Prometheus scraping to a private network / the proxy's admin
+  vhost). The second option is less code and matches "single operator,
+  trusted network for ops tooling" — recommended default, but flagging as a
+  **decision needed**.
+
+### Decision needed (recommended default given)
+
+- Hand-rolled text exposition vs. `client_golang` dependency — recommend
+  hand-rolled first; fall back if it proves too fiddly.
+- `/metrics` auth story — recommend "unauthenticated but not exposed through
+  the public vhost" (document in P10's reverse-proxy example: only proxy
+  `/v1/` and web-UI paths publicly; `/metrics` and `/healthz` reachable only
+  on the origin's private listener/network).
+
+### Acceptance criteria
+
+- `/metrics` returns valid Prometheus text-exposition format (parseable by
+  `promtool check metrics` or a quick manual scrape).
+- Cardinality stays bounded: no raw `vaultId`, username, or token value ever
+  becomes a label.
+- A synthetic panic (P1's test route) increments `panics_total`.
+- No new `go.mod` dependency in the default (hand-rolled) path.
+
+---
+
+## P7 — No CI
+
+**Category:** ops/deployability. **Status:** TODO.
+
+### Current state
+
+No `.github/` directory at all — confirmed by listing the repo root. Tests,
+`go vet`, and `gofmt` checks (all documented as the local dev loop in the
+README's "Development" section) only run when a human remembers to run them
+locally before pushing.
+
+### Why it matters
+
+This is the single highest-leverage ops item: everything else in this spec
+(and any future change) is only as trustworthy as "did someone remember to
+run the checks." A release process without CI isn't really a release
+process.
+
+### Target shape
+
+`.github/workflows/ci.yml`, triggered on push + pull_request to `main`:
+
+```yaml
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - run: gofmt -l . | tee /dev/stderr | (! read -r)   # fails if gofmt -l prints anything
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test ./... -race
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false   # build-only sanity check in CI; actual publish is a separate, explicit release step (see P8)
+```
+- Match the Go version to `go.mod`'s `go 1.26.5` directive (pin the
+  `setup-go` version to whatever's actually installed/tested locally, don't
+  let it silently float to a newer toolchain in CI than what's been tested).
+- `go test ./... -race` is worth the extra CI time given `internal/store`'s
+  explicit concurrency story (`writeMu`, `lastUsedMu`, WAL) — this is exactly
+  the kind of code where a race is easy to introduce silently.
+- `govulncheck` catches known-vulnerable versions of the (few) dependencies
+  this project has — cheap, high value, matches the "ops & deployability"
+  focus area directly.
+
+### Acceptance criteria
+
+- A PR with a `gofmt`-dirty file, a `go vet` warning, or a failing test is
+  blocked (red CI check).
+- CI runs on every push to `main` and every PR.
+- The Docker image still builds successfully in CI (catches
+  Dockerfile/go.mod drift before it reaches a real deploy).
+
+---
+
+## P8 — No version stamping
+
+**Category:** ops/deployability. **Status:** TODO.
+
+### Current state
+
+`cmd/server/main.go` has no version string anywhere. The startup log line
+(`main.go:90`, `log.Info("listening", "addr", ..., "data", ..., "registration", ...)`)
+doesn't say what build is running. If something goes wrong in production and
+logs get shared for debugging, there's no way to correlate "which commit is
+this" without asking the operator to check their deploy history.
+
+### Why it matters
+
+Minimal cost, real payoff the first time there's a "is this fixed in your
+version?" support conversation (including with yourself, months later).
+
+### Target shape
+
+```go
+// cmd/server/main.go
+var version = "dev" // overridden via -ldflags at build time
+```
+Build with:
+```
+go build -trimpath -ldflags="-s -w -X main.version=$(git describe --tags --always --dirty)" -o vsync-server ./cmd/server
+```
+- Update the `Dockerfile`'s build stage (currently
+  `RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/vsync-server ./cmd/server`,
+  `Dockerfile:8`) to accept a build arg and thread it through:
+  ```dockerfile
+  ARG VERSION=dev
+  RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/vsync-server ./cmd/server
+  ```
+  and have CI (P7) or a release script pass `--build-arg VERSION=$(git describe ...)`.
+- Log it on startup: `log.Info("listening", "version", version, "addr", ..., ...)`.
+- Expose it somewhere machine-readable too — cheapest option: add it as a
+  label on `/healthz`'s success body or a dedicated tiny `GET /version` →
+  `{"version": "..."}`. Either is fine; a dedicated endpoint is slightly
+  cleaner since `/healthz`'s body is currently a plain string, not JSON, and
+  changing that shape could break something polling it for exactly "ok".
+  **Recommended: add `GET /version` instead of changing `/healthz`'s body.**
+
+### Acceptance criteria
+
+- `docker run vault-sync-server` (or the built binary) logs a real version
+  string on startup when built via the documented `git describe`-based
+  command, and `dev` when built with plain `go build` (no ldflags) — i.e.
+  nothing breaks for a quick local `go run`.
+- `GET /version` returns the same string as the startup log.
+
+---
+
+## P9 — No LICENSE file
+
+**Category:** ops/deployability. **Status:** TODO — **Decision needed, blocking.**
+
+### Current state
+
+`ls LICENSE*` at the repo root returns nothing. `go.mod`'s module path
+(`github.com/lumpsoid/obsidian-sync-server`) implies this may end up public
+on GitHub; right now it has no license at all, which (by default copyright
+law) means **no one but the copyright holder has any rights to use, copy, or
+modify it** — even though it's presumably meant to be shared/self-hosted by
+others (the whole README is written as if for third-party operators: "Quick
+start," a full config table, Docker instructions).
+
+### Why it matters
+
+This is a legal/intent decision, not a code decision — I'm flagging it rather
+than picking one. Common choices for a project like this:
+- **AGPL-3.0** — common for self-hosted server software specifically because
+  it closes the "SaaS loophole" (someone can't take this, run it as a
+  competing hosted service, and not share their modifications). Given this is
+  explicitly an end-to-end-encrypted, privacy-motivated project, AGPL is a
+  frequent choice for that philosophical alignment.
+- **MIT / Apache-2.0** — maximally permissive, simplest, most common default
+  for a solo/small project with no strong feelings about downstream reuse.
+- **Source-available but not OSI-open** (e.g. a "personal use" license) — if
+  the intent is "look at the code, run it yourself, but don't redistribute" —
+  less common but worth naming since the README doesn't currently state
+  intent either way.
+
+**Action for the next agent: ask the user which license before adding one.**
+Don't default to one silently — this is exactly the kind of call that isn't
+recoverable-by-code-review the way a config default is.
+
+### Acceptance criteria
+
+- A `LICENSE` file exists at the repo root matching the user's chosen
+  license.
+- The README gains a one-line "## License" section (or a footer line)
+  pointing at it, per common convention (check if the README currently has
+  no license section at all — confirmed it doesn't, from the earlier read).
+- `go.mod`/module metadata needs no change (Go doesn't encode license info
+  there).
+
+---
+
+## P10 — No deployment artifacts beyond the Dockerfile
+
+**Category:** ops/deployability. **Status:** TODO.
+
+### Current state
+
+The repo has a `Dockerfile` (multi-stage, distroless, static binary — this
+part is already good, no changes needed) and README prose describing a
+`docker run` one-liner plus a one-sentence mention of "put it behind a
+TLS-terminating reverse proxy." There's no `docker-compose.yml`, no systemd
+unit example for a non-Docker deploy, and no concrete reverse-proxy config
+example (just a name-drop of "Caddy/nginx/Traefik").
+
+### Why it matters
+
+"Production ready" for a self-hosted project means an operator who isn't the
+author can go from zero to a running, TLS-terminated, auto-restarting
+instance without reverse-engineering the intent from prose. This is
+documentation/config, not Go code, but it's squarely "ops & deployability."
+
+### Target shape
+
+Three small artifacts, plus a README update tying them together:
+
+1. **`docker-compose.yml`** (repo root):
+   ```yaml
+   services:
+     vault-sync:
+       build: .
+       restart: unless-stopped
+       ports: ["127.0.0.1:8080:8080"]   # bind to loopback; the proxy talks to it, not the public internet directly
+       volumes: ["vault-sync-data:/data"]
+       environment:
+         SYNC_COOKIE_SECURE: "true"
+         SYNC_ALLOW_REGISTRATION: "false"   # operator flips true only long enough to create their account, then off
+       healthcheck:
+         test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+         interval: 30s
+         timeout: 5s
+         retries: 3
+   volumes:
+     vault-sync-data:
+   ```
+   Note: distroless images have no shell/`wget` — either add a tiny healthcheck
+   binary, use Docker's `HEALTHCHECK` at the Dockerfile level with a Go-based
+   check, or accept that `docker-compose`'s healthcheck needs `curl`/`wget`
+   present and adjust the base image / add a minimal healthcheck tool. Flag
+   this concretely rather than shipping a healthcheck stanza that silently
+   never runs on the current `distroless/static` base.
+2. **Example reverse-proxy config** (`docs/deploy-caddy-example.md` or inline
+   in the README) — a real Caddyfile snippet terminating TLS and proxying to
+   the loopback port from the compose file above, explicitly setting whatever
+   header P2 standardized on for the trusted-client-IP story (e.g.
+   `header_up X-Forwarded-For {remote_host}` with Caddy's default behavior
+   already doing this correctly — verify Caddy's default `reverse_proxy`
+   sets `X-Forwarded-For` correctly and document that `SYNC_TRUST_PROXY_HEADERS=true`
+   is then safe to set).
+3. **systemd unit example** (`docs/vault-sync.service`, for operators who
+   don't want Docker) — with reasonable hardening:
+   ```ini
+   [Unit]
+   Description=Vault Sync Server
+   After=network.target
+
+   [Service]
+   ExecStart=/usr/local/bin/vsync-server
+   Environment=SYNC_DATA_DIR=/var/lib/vault-sync
+   Environment=SYNC_COOKIE_SECURE=true
+   Restart=on-failure
+   DynamicUser=yes
+   StateDirectory=vault-sync
+   NoNewPrivileges=yes
+   ProtectSystem=strict
+   ProtectHome=yes
+   PrivateTmp=yes
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+   (`DynamicUser=yes` + `StateDirectory=` is the standard systemd-native way
+   to avoid manually creating a service user/chown-ing a data dir.)
+
+### Acceptance criteria
+
+- `docker compose up` (with the healthcheck concern from item 1 resolved one
+  way or another) brings up a working server on loopback:8080.
+- The systemd unit starts the binary as an unprivileged dynamic user, data
+  persists under `/var/lib/vault-sync` across restarts.
+- README references all three artifacts from its existing "Quick start" /
+  Docker section instead of leaving the reverse-proxy step as unlinked prose.
+
+---
+
+## P11 — No backup/restore story
+
+**Category:** ops/deployability. **Status:** TODO.
+
+### Current state
+
+Data lives in two places per `internal/config/config.go`: `DBPath` (a WAL-mode
+SQLite file, per `internal/store/store.go:88-91`) and `BlobDir` (a plain
+directory tree). Nothing in the repo documents how to safely back either up.
+Naively `cp`-ing a live WAL-mode SQLite file mid-write risks an inconsistent
+snapshot (the `-wal`/`-shm` files need to be captured consistently with the
+main file, or the copy needs to go through SQLite's own backup API).
+
+### Why it matters
+
+This server is explicitly the **only** copy of the oplog and blob metadata
+(clients replay from it; per the README, "losing the vault passphrase means
+losing the data" — but losing the *server's disk* loses the data too, for
+every device that hasn't already pulled everything down). A production
+release with no backup guidance is one disk failure away from total data
+loss for every user of that instance.
+
+### Target shape
+
+1. **A safe hot-backup mechanism.** SQLite's `VACUUM INTO 'path'` produces a
+   consistent, defragmented snapshot of a live database **without requiring
+   application downtime**, and `modernc.org/sqlite` (already the project's
+   driver) supports it since it's a standard SQL statement executed via
+   `database/sql`, not a CGO-specific API. Add a small CLI subcommand
+   alongside the existing `seed`/`promote` ones in `cmd/server/`:
+   ```
+   server backup -out /path/to/backup-2026-07-26.db
+   ```
+   implemented as `db.ExecContext(ctx, "VACUUM INTO ?", outPath)` against the
+   already-open store. Document that the blob directory (`BlobDir`) is
+   backed up separately via a normal file copy/`rsync`/`tar` — blobs are
+   immutable-once-written and content-addressed, so a filesystem-level
+   backup tool (even one that runs concurrently with the server) is safe for
+   that half; only the DB needs the `VACUUM INTO` treatment.
+2. **Document a restore procedure**: stop the server, replace `DBPath` with
+   the backup file, restore the blob directory, restart. Note that a backup
+   taken at time T and a blob directory synced at a slightly different time
+   T' could in principle reference a blob hash the DB backup doesn't know
+   about yet (or vice versa) — since blobs are content-addressed and ops
+   validate blob presence before accepting (`ErrMissingBlob`, spec §4.2), an
+   extra unreferenced blob file is harmless; a missing blob referenced by a
+   restored op would surface to the client as a failed pull of that blob —
+   worth one sentence of documentation, not code, since it's an inherent
+   property of backing up two independent stores.
+3. **A cron example** in the docs (`docs/backup.md` or a README section):
+   ```
+   0 3 * * * /usr/local/bin/vsync-server backup -out /backups/vault-sync-$(date +\%F).db && \
+             tar czf /backups/blobs-$(date +\%F).tar.gz -C /var/lib/vault-sync blobs && \
+             find /backups -mtime +30 -delete
+   ```
+
+### Acceptance criteria
+
+- `server backup -out <path>` produces a valid, openable SQLite file while
+  the main server process keeps serving requests concurrently (test: run it
+  against a store with concurrent writes happening, e.g. reuse the existing
+  `internal/store/bench_test.go` concurrency harness pattern, and confirm the
+  output file passes `PRAGMA integrity_check` afterward).
+- README/docs describe the full backup + restore procedure, including the
+  DB-vs-blobs consistency caveat above.
+
+---
+
+## P12 — Unbounded blob storage growth (documentation-only caveat)
+
+**Category:** ops/deployability. **Status:** TODO — doc-only, no code change
+required for v1.
+
+### Current state
+
+Per the README's own "Resolved v1 decisions" section: *"Blob GC —
+retain-all in v1 (GC is checkpoint-driven, and there are no checkpoints
+yet)."* This is an intentional, already-documented product decision — **not
+a bug to fix**. But nothing currently tells an operator *how fast* to expect
+disk usage to grow or what to monitor.
+
+### Why it matters
+
+A production release should set correct operator expectations up front
+rather than have someone discover "oh, it never deletes anything" when their
+disk fills up. This is squarely a documentation gap, not a code change — the
+retain-all behavior itself is correct-by-design per the existing v1 decision
+record and should **not** be touched as part of this spec.
+
+### Target shape
+
+Add a short "Disk usage & monitoring" note to the README (near the existing
+"Not in v1" section, which already sets similar expectations for
+checkpoints/GC):
+
+- Blob storage only grows in v1; plan disk capacity accordingly for
+  expected vault sizes × number of vaults.
+- Recommend the operator alert on disk-free-space for `SYNC_DATA_DIR`
+  (whatever monitoring stack they already have — this doesn't need new
+  code, just a pointer, e.g. "a `node_exporter` disk-space alert on the
+  `SYNC_DATA_DIR` mount is sufficient").
+- Cross-reference this note from P11's backup docs, since backup storage
+  will grow proportionally too.
+
+### Acceptance criteria
+
+- README (or a linked `docs/` page) states the retain-all behavior's disk
+  implication explicitly and points to a concrete, actionable monitoring
+  suggestion.
+- No code changes made under this item — if anyone starts writing GC logic
+  in the course of this item, that's scope creep; stop and confirm with the
+  user first (GC was explicitly deferred to v2 in the existing product
+  decision record).
+
+---
+
+## Correct-by-contract (do not change)
+
+Carried forward / newly confirmed during this audit — call these out so a
+future pass doesn't "fix" something that's already right:
+
+- Graceful shutdown (`cmd/server/main.go:79-88`, `SIGINT`/`SIGTERM` →
+  `srv.Shutdown` with a 10s timeout) is already correct.
+- WAL mode + `busy_timeout` + serialized writes
+  (`internal/store/store.go:88-97`) is the right concurrency model for a
+  single-node deployment; don't introduce a connection-pool-based
+  "optimization" that reintroduces `SQLITE_BUSY` races.
+- Session cookies already set `HttpOnly`, `SameSite=Lax`, and conditional
+  `Secure` (`internal/web/web.go:148-156`) — correct as-is.
+- No CORS headers anywhere is **intentional, not an oversight**: the only
+  client is the Obsidian plugin's `requestUrl` (a non-browser HTTP client
+  that ignores CORS entirely, per `[[client-repo-location]]`), and the web
+  UI is same-origin form posts with no cross-origin fetch/XHR anywhere in
+  the templates. Adding `Access-Control-Allow-Origin` would only widen the
+  attack surface for no functional benefit — don't add it "for safety."
+- Distroless, static, `CGO_ENABLED=0` Docker build (`Dockerfile:1-17`) is
+  already the right shape; P8/P10 extend it (build arg for version, compose
+  file) without changing this core approach.
+- Password hashing (bcrypt, `internal/store/accounts.go`) and token hashing
+  (SHA-256 over a 24-random-byte high-entropy secret,
+  `internal/store/accounts.go` `hashToken`/`randomToken`) are both
+  appropriate for their respective threat models (low-entropy human
+  passwords vs. high-entropy bearer tokens) — P3 only touches the
+  *timing*, not the algorithm choice, for `Authenticate`.
+
+## Global acceptance / done-check for the whole spec
+
+For every item marked DONE, confirm:
+
+1. `go build ./...`, `go vet ./...`, `gofmt -l .` (empty output), and
+   `go test ./... -race` all pass.
+2. No new `go.mod` entry was added without an explicit note in that item's
+   section explaining why it was necessary.
+3. Every new limit/threshold/decision lives in `internal/config` +
+   `internal/domain`, following the existing F1–F8 placement contract — not
+   inlined in `internal/httpapi` or `internal/web`.
+4. Nothing in the "Correct-by-contract" section above was modified.
+5. Each "Decision needed" item was actually confirmed with the user, not
+   silently defaulted.

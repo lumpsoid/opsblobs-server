@@ -15,6 +15,7 @@ import (
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
 	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
+	"github.com/lumpsoid/obsidian-sync-server/internal/reqid"
 )
 
 // API holds the dependencies for the sync endpoints. Each is a narrow,
@@ -152,7 +153,7 @@ func (a *API) authVault(w http.ResponseWriter, r *http.Request) (authedVault, bo
 			writeError(w, http.StatusForbidden, "vault owned by another account")
 			return authedVault{}, false
 		}
-		a.internalError(w, "ensure vault access", err)
+		a.internalError(w, r, "ensure vault access", err)
 		return authedVault{}, false
 	}
 	return authedVault{user: user, vaultID: vaultID}, true
@@ -184,7 +185,7 @@ func (a *API) handlePullOps(w http.ResponseWriter, r *http.Request) {
 
 	ops, nextCursor, hasMore, err := a.OpsR.PullOps(r.Context(), av.vaultID, window)
 	if err != nil {
-		a.internalError(w, "pull ops", err)
+		a.internalError(w, r, "pull ops", err)
 		return
 	}
 	out := pullResultJSON{Ops: make([]opRecordJSON, 0, len(ops)), NextCursor: nextCursor, HasMore: hasMore}
@@ -239,7 +240,7 @@ func (a *API) handleAppendOps(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}
-		a.internalError(w, "append ops", err)
+		a.internalError(w, r, "append ops", err)
 		return
 	}
 	out := appendResultJSON{Assigned: make([]assignedJSON, 0, len(assigned)), HeadCursor: head}
@@ -273,7 +274,7 @@ func (a *API) handleCheckBlobs(w http.ResponseWriter, r *http.Request) {
 	}
 	absent, err := a.Blobs.CheckBlobs(r.Context(), av.vaultID, parsed)
 	if err != nil {
-		a.internalError(w, "check blobs", err)
+		a.internalError(w, r, "check blobs", err)
 		return
 	}
 	for _, h := range absent {
@@ -333,7 +334,7 @@ func (a *API) handleBatchBlobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := a.Blobs.WriteBlobs(r.Context(), av.vaultID, inputs); err != nil {
-		a.internalError(w, "batch blobs", err)
+		a.internalError(w, r, "batch blobs", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, batchResJSON{Count: len(inputs)})
@@ -377,7 +378,7 @@ func (a *API) handleFetchBlobs(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, "blob batch response exceeds max size")
 			return
 		}
-		a.internalError(w, "fetch blobs", err)
+		a.internalError(w, r, "fetch blobs", err)
 		return
 	}
 
@@ -421,7 +422,7 @@ func (a *API) handlePutBlob(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, "blob exceeds max size")
 			return
 		}
-		a.internalError(w, "put blob", err)
+		a.internalError(w, r, "put blob", err)
 		return
 	}
 	if created {
@@ -447,7 +448,7 @@ func (a *API) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		a.internalError(w, "get blob", err)
+		a.internalError(w, r, "get blob", err)
 		return
 	}
 	defer rc.Close()
@@ -494,7 +495,7 @@ func (a *API) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	// already owns it; ErrVaultForbidden means another account does.
 	owner, err := a.Owners.VaultOwner(r.Context(), vaultID)
 	if err != nil {
-		a.internalError(w, "preflight vault owner", err)
+		a.internalError(w, r, "preflight vault owner", err)
 		return
 	}
 	claim, err := domain.DecideVaultAccess(owner, user.ID)
@@ -503,7 +504,7 @@ func (a *API) handlePreflight(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		a.internalError(w, "preflight decide access", err)
+		a.internalError(w, r, "preflight decide access", err)
 		return
 	}
 	out := preflightResJSON{Claimed: !claim}
@@ -523,14 +524,14 @@ func (a *API) handlePreflight(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, domain.ErrBlobNotFound):
 			// unstamped — leave keyCheck null
 		case err != nil:
-			a.internalError(w, "preflight key-check", err)
+			a.internalError(w, r, "preflight key-check", err)
 			return
 		default:
 			defer rc.Close()
 			if size <= maxKeyCheckBytes {
 				b, err := io.ReadAll(rc)
 				if err != nil {
-					a.internalError(w, "preflight read key-check", err)
+					a.internalError(w, r, "preflight read key-check", err)
 					return
 				}
 				s := base64.StdEncoding.EncodeToString(b)
@@ -574,9 +575,9 @@ func (a *API) decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
-func (a *API) internalError(w http.ResponseWriter, ctx string, err error) {
+func (a *API) internalError(w http.ResponseWriter, r *http.Request, ctx string, err error) {
 	if a.Log != nil {
-		a.Log.Error("internal error", "op", ctx, "err", err)
+		a.Log.Error("internal error", "req_id", reqid.FromContext(r.Context()), "op", ctx, "err", err)
 	}
 	writeError(w, http.StatusInternalServerError, "internal error")
 }
