@@ -356,6 +356,9 @@ have yet, or vice versa. An extra, unreferenced blob file is harmless. A missing
 a restored op surfaces to the client as a failed pull of that one blob — an inherent property of
 backing up two independent stores, not a bug.
 
+Since blobs are retained forever (see "Disk usage & monitoring" below), backup storage for the
+blob directory grows right along with it — plan backup retention/capacity accordingly.
+
 ---
 
 ## Resolved v1 decisions
@@ -392,6 +395,16 @@ gofmt -l .
 
 Checkpoints/snapshots, server-side blob GC, multi-node deployment, and account recovery / token
 rotation beyond create-and-revoke.
+
+## Disk usage & monitoring
+
+Blob storage only grows in v1 — see "Blob GC" above. There is no automatic cleanup, so plan disk
+capacity for `SYNC_DATA_DIR` up front, sized to your expected vault sizes times the number of
+vaults you host, and revisit as vaults grow. Alert on disk-free-space for the `SYNC_DATA_DIR`
+mount using whatever monitoring stack you already run — a `node_exporter` disk-space alert on
+that mount is sufficient; no new code or endpoint is needed for this. Backup storage (see
+"Backup & restore" above) grows proportionally to the same data, so factor it into the same
+capacity plan.
 
 ## License
 

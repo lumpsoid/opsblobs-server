@@ -1492,7 +1492,7 @@ loss for every user of that instance.
 
 ## P12 — Unbounded blob storage growth (documentation-only caveat)
 
-**Category:** ops/deployability. **Status:** TODO — doc-only, no code change
+**Category:** ops/deployability. **Status:** DONE — doc-only, no code change
 required for v1.
 
 ### Current state
@@ -1535,6 +1535,23 @@ checkpoints/GC):
   in the course of this item, that's scope creep; stop and confirm with the
   user first (GC was explicitly deferred to v2 in the existing product
   decision record).
+
+### Outcome (applied)
+
+- New `## Disk usage & monitoring` section in `README.md`, placed
+  immediately after the existing `## Not in v1` section: states that blob
+  storage only grows in v1, that capacity should be planned for expected
+  vault sizes × number of vaults, and recommends a `node_exporter`
+  disk-free-space alert on the `SYNC_DATA_DIR` mount as a concrete, no-new-
+  code monitoring suggestion.
+- `## Backup & restore` gained one cross-reference sentence noting that
+  backup storage for the blob directory grows proportionally to the
+  retain-all blob store and pointing at the new section for capacity
+  planning.
+- No code changes: `internal/domain`, `internal/config`, and every other
+  package are untouched; `gofmt -l .`, `go vet ./...`, `go build ./...`,
+  and `go test ./... -race` all pass unchanged. The retain-all GC decision
+  itself was not touched.
 
 ---
 
