@@ -960,7 +960,7 @@ documentation note deferred to P10.
 
 ## P7 — No CI
 
-**Category:** ops/deployability. **Status:** TODO.
+**Category:** ops/deployability. **Status:** DONE.
 
 ### Current state
 
@@ -1031,6 +1031,27 @@ jobs:
 - CI runs on every push to `main` and every PR.
 - The Docker image still builds successfully in CI (catches
   Dockerfile/go.mod drift before it reaches a real deploy).
+
+### Outcome (applied)
+
+- New `.github/workflows/ci.yml`, matching the target shape exactly:
+  triggered on `push` to `main` and on every `pull_request`.
+- `test` job: `actions/checkout@v4` → `actions/setup-go@v5` pinned to
+  `go-version: '1.26.5'` (matches `go.mod`'s `go 1.26.5` directive exactly,
+  not just the minor series) with module caching enabled → `gofmt -l . | tee
+  /dev/stderr | (! read -r)` (fails the step if any file is unformatted) →
+  `go vet ./...` → `go build ./...` → `go test ./... -race` → installs and
+  runs `govulncheck ./...`.
+- `docker` job: `needs: test` (only runs after the test job is green),
+  builds the repo-root `Dockerfile` via `docker/setup-buildx-action@v3` +
+  `docker/build-push-action@v6` with `push: false` — build-only sanity
+  check, no registry credentials or publish step involved.
+- Verified locally before committing: `gofmt -l .` (empty), `go vet ./...`,
+  `go build ./...`, and `go test ./... -race` all pass across every package
+  (`internal/app`, `internal/domain`, `internal/httpapi`, `internal/reqid`,
+  `internal/store`, `internal/usecase`, `internal/web`, `cmd/server`).
+- No `go.mod` changes — `govulncheck` is installed on the CI runner via `go
+  install ... @latest`, not added as a module dependency.
 
 ---
 
