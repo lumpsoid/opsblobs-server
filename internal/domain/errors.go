@@ -8,7 +8,9 @@ import "errors"
 var (
 	// ErrUserExists is returned when a username is already taken.
 	ErrUserExists = errors.New("username already taken")
-	// ErrNoUser is returned when no account matches a username.
+	// ErrNoUser is returned when no account matches a username (e.g.
+	// PromoteToAdmin). Authenticate does not return this — it maps an unknown
+	// username to ErrBadPassword to avoid a username-enumeration signal.
 	ErrNoUser = errors.New("no such user")
 	// ErrBadPassword is returned when a password does not match.
 	ErrBadPassword = errors.New("incorrect password")

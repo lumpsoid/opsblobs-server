@@ -438,7 +438,7 @@ to a new rule.
 
 ## P3 — Username-enumeration timing side channel in `Authenticate`
 
-**Category:** security. **Status:** TODO.
+**Category:** security. **Status:** DONE.
 
 ### Current state
 
@@ -522,6 +522,38 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (*U
   structure now guarantees it).
 - Existing `internal/store` account tests and `internal/web` login-flow tests
   pass unchanged (generic error message behavior is preserved).
+
+### Outcome (applied)
+
+- `internal/store/accounts.go`: `Authenticate` now always calls
+  `bcrypt.CompareHashAndPassword`. On an unknown username it compares against
+  a new package-level `dummyBcryptHash` constant (a bcrypt hash of a fixed,
+  unused placeholder password, generated once and hardcoded) instead of
+  returning immediately. The `known bool` from the row lookup is folded into
+  the same comparison branch, so an unknown username now returns
+  `ErrBadPassword` — the same error a known username with a wrong password
+  returns — instead of the old `ErrNoUser`.
+- `internal/domain/errors.go`: updated the `ErrNoUser` doc comment to note
+  that `Authenticate` no longer returns it (it's still returned by
+  `PromoteToAdmin`, whose lookup is unaffected and unchanged).
+- Verified every `Authenticate` caller:
+  - `internal/web/web.go` `handleLogin` already renders the same generic
+    `deniedLoginFlash` for any error from `Authenticate` — no branching on
+    `ErrNoUser` vs `ErrBadPassword`, so behavior is unchanged.
+  - `cmd/server/seed.go` `createOrFindUser` wraps whatever `Authenticate`
+    returns with `fmt.Errorf` generically — no branching on the specific
+    error value.
+  - Grepped the whole repo for `ErrNoUser`/`ErrBadPassword`: the only other
+    use is `cmd/server/promote.go`, which calls `PromoteToAdmin` (a separate
+    lookup, untouched by this change).
+- Added `internal/store/accounts_test.go`: unit tests for `Authenticate`
+  covering unknown-username → `ErrBadPassword` (and explicitly *not*
+  `ErrNoUser`), wrong-password → `ErrBadPassword`, a success path, and a
+  coarse timing regression guard (`testing.Short()`-skippable) asserting the
+  unknown-username path's average latency isn't a small fraction of the
+  known-user-wrong-password path's — i.e. bcrypt isn't being skipped.
+- `gofmt -l .` clean, `go vet ./...` clean, `go build ./...` and
+  `go test ./... -race` both pass (full suite, including the new tests).
 
 ---
 

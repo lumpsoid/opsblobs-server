@@ -42,20 +42,30 @@ func (s *Store) CreateUser(ctx context.Context, username Username, password Pass
 	return &User{ID: id, Username: name}, nil
 }
 
-// Authenticate verifies a username/password pair.
+// dummyBcryptHash is a bcrypt hash of a fixed, unused placeholder password
+// (generated once, hardcoded). Its plaintext is irrelevant — it exists only
+// so Authenticate always pays bcrypt's cost, even for an unknown username,
+// keeping the unknown-username and wrong-password paths time-similar and
+// closing the structural timing side channel that would otherwise let an
+// attacker enumerate valid usernames.
+const dummyBcryptHash = "$2a$10$5wJcZmhstBRU0pmZM/CTo.GjuWbANnlPrzEKxLBWLLnc0mi33Z7yK"
+
+// Authenticate verifies a username/password pair. An unknown username and a
+// wrong password both return ErrBadPassword — see dummyBcryptHash for why.
 func (s *Store) Authenticate(ctx context.Context, username, password string) (*User, error) {
 	var id int64
 	var hash string
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, password_hash FROM users WHERE username = ?`,
 		strings.TrimSpace(username)).Scan(&id, &hash)
+	known := true
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNoUser
-	}
-	if err != nil {
+		known = false
+		hash = dummyBcryptHash
+	} else if err != nil {
 		return nil, err
 	}
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil || !known {
 		return nil, ErrBadPassword
 	}
 	return &User{ID: id, Username: username}, nil
