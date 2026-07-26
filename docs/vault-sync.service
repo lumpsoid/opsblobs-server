@@ -1,0 +1,33 @@
+# Example systemd unit for operators who don't want Docker.
+#
+# Install:
+#   go build -trimpath -ldflags="-s -w -X main.version=$(git describe --tags --always --dirty)" \
+#     -o /usr/local/bin/vsync-server ./cmd/server
+#   cp docs/vault-sync.service /etc/systemd/system/vault-sync.service
+#   systemctl daemon-reload
+#   systemctl enable --now vault-sync
+#
+# DynamicUser=yes + StateDirectory= is systemd's standard way to run as an
+# unprivileged, per-service user without manually creating one or chown-ing
+# a data directory: systemd creates /var/lib/vault-sync owned by that user
+# and keeps it across restarts (but removes it on `systemctl clean`, not on
+# stop/restart).
+
+[Unit]
+Description=Vault Sync Server
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/vsync-server
+Environment=SYNC_DATA_DIR=/var/lib/vault-sync
+Environment=SYNC_COOKIE_SECURE=true
+Restart=on-failure
+DynamicUser=yes
+StateDirectory=vault-sync
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

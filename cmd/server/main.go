@@ -4,10 +4,13 @@
 //
 // Subcommands:
 //
-//	server            run the HTTP server (default)
-//	server seed ...   create a user + API token and print the token (for
-//	                  integration tests and initial bootstrap)
-//	server promote .. grant admin to an existing user (for the /admin panel)
+//	server              run the HTTP server (default)
+//	server seed ...     create a user + API token and print the token (for
+//	                    integration tests and initial bootstrap)
+//	server promote ..   grant admin to an existing user (for the /admin panel)
+//	server healthcheck  exit 0 if this host's own GET /healthz is 200, else
+//	                    non-zero (for Docker/Compose HEALTHCHECK, since the
+//	                    distroless runtime image has no shell/curl/wget)
 package main
 
 import (
@@ -44,6 +47,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "promote" {
 		if err := runPromote(os.Args[2:]); err != nil {
 			log.Error("promote", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		if err := runHealthcheck(); err != nil {
+			log.Error("healthcheck", "err", err)
 			os.Exit(1)
 		}
 		return

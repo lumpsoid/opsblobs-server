@@ -1217,7 +1217,7 @@ privacy-motivated project.
 
 ## P10 — No deployment artifacts beyond the Dockerfile
 
-**Category:** ops/deployability. **Status:** TODO.
+**Category:** ops/deployability. **Status:** DONE.
 
 ### Current state
 
@@ -1305,6 +1305,52 @@ Three small artifacts, plus a README update tying them together:
   persists under `/var/lib/vault-sync` across restarts.
 - README references all three artifacts from its existing "Quick start" /
   Docker section instead of leaving the reverse-proxy step as unlinked prose.
+
+### Outcome (applied)
+
+Resolved the distroless-healthcheck concern concretely rather than shipping a
+stanza that silently never runs: added a `healthcheck` subcommand to the
+server binary itself (stdlib `net/http`, no new dependency), so
+`docker compose`'s `test:` can `exec` the static binary directly — no
+shell/`curl`/`wget` required inside the `distroless/static-debian12` image.
+
+- `cmd/server/healthcheck.go` (new): `runHealthcheck()` loads config the same
+  way `runServer`/`runSeed`/`runPromote` do, parses the port out of
+  `cfg.Addr`, does a 5s-timeout `GET http://127.0.0.1:<port>/healthz`, and
+  returns an error (→ non-zero exit) on any transport error or non-200
+  status.
+- `cmd/server/main.go`: dispatches `server healthcheck` alongside the
+  existing `seed`/`promote` subcommands; doc comment at the top of the file
+  updated to list it.
+- `docker-compose.yml` (new, repo root): builds from the local `Dockerfile`,
+  binds `127.0.0.1:8080:8080`, sets `SYNC_COOKIE_SECURE=true` and
+  `SYNC_ALLOW_REGISTRATION=false` by default, and a `healthcheck:` stanza
+  running `["CMD", "/vsync-server", "healthcheck"]` (exec form — no shell
+  invoked, matching the distroless image). `Dockerfile` itself is untouched,
+  per the Correct-by-contract note that P10 extends it only via the compose
+  file.
+- `docs/deploy-caddy-example.md` (new): a complete Caddyfile
+  (`reverse_proxy 127.0.0.1:8080`) terminating TLS in front of the compose
+  service, documenting that Caddy's `reverse_proxy` sets `X-Forwarded-For`
+  correctly by default and that `SYNC_TRUST_PROXY_HEADERS=true` is safe once
+  the proxy is the only thing that can reach the server directly.
+- `docs/vault-sync.service` (new): the systemd unit from the spec's target
+  shape verbatim (`DynamicUser=yes`, `StateDirectory=vault-sync`, plus the
+  hardening flags), with an install/build comment block added at the top.
+- `README.md`: the "Quick start" Docker paragraph now leads with
+  `docker compose up -d` and links `docker-compose.yml`, explains the
+  registration/cookie-secure defaults, keeps a plain `docker build`/`run`
+  fallback, and links `docs/vault-sync.service` and
+  `docs/deploy-caddy-example.md` for the non-Docker and TLS-termination
+  steps respectively — replacing the old unlinked "Caddy/nginx/Traefik"
+  prose mention.
+- Verified: `gofmt -l .` (clean), `go vet ./...`, `go build ./...`, and
+  `go test ./... -race` all pass. Built the binary and exercised the new
+  subcommand directly (no `docker` binary available in this environment, so
+  `docker compose up` itself could not be run): started it on a scratch data
+  dir and confirmed `server healthcheck` exits `0` while it's up, then
+  stopped the server and confirmed the same command exits `1` with a
+  `connection refused` error once `/healthz` is unreachable.
 
 ---
 

@@ -1,0 +1,25 @@
+services:
+  vault-sync:
+    build: .
+    restart: unless-stopped
+    # Bind to loopback only — the reverse proxy (see docs/deploy-caddy-example.md)
+    # talks to this port, never the public internet directly.
+    ports: ["127.0.0.1:8080:8080"]
+    volumes: ["vault-sync-data:/data"]
+    environment:
+      SYNC_COOKIE_SECURE: "true"
+      # Flip to "true" only long enough to register the first account, then
+      # back to "false" to lock the server down.
+      SYNC_ALLOW_REGISTRATION: "false"
+    healthcheck:
+      # The runtime image is distroless (no shell, no curl/wget), so the
+      # healthcheck execs the server binary's own "healthcheck" subcommand
+      # (cmd/server/healthcheck.go), which hits its own GET /healthz over
+      # loopback and exits non-zero on anything but 200.
+      test: ["CMD", "/vsync-server", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  vault-sync-data:

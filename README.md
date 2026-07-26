@@ -264,15 +264,33 @@ go build -trimpath -ldflags="-s -w -X main.version=$(git describe --tags --alway
 Open <http://localhost:8080>, register, and create an API token. Configure the plugin with the
 server URL, your `vaultId`, the token, and your vault passphrase.
 
-Docker (static distroless image):
+Docker (static distroless image), via the provided [`docker-compose.yml`](docker-compose.yml):
+
+```sh
+docker compose up -d
+```
+
+This binds the server to `127.0.0.1:8080` only, sets `SYNC_COOKIE_SECURE=true` and
+`SYNC_ALLOW_REGISTRATION=false` by default, and runs a healthcheck (the image is distroless, so
+the healthcheck execs the binary's own `healthcheck` subcommand rather than `curl`/`wget`, neither
+of which exist in the image). Flip `SYNC_ALLOW_REGISTRATION` to `true` in `docker-compose.yml` long
+enough to register your account, then back to `false`.
+
+A plain `docker build`/`docker run` also works if you'd rather not use Compose:
 
 ```sh
 docker build -t vault-sync-server .
-docker run -p 8080:8080 -v vault-sync-data:/data vault-sync-server
+docker run -p 127.0.0.1:8080:8080 -v vault-sync-data:/data vault-sync-server
 ```
 
-> **Behind HTTPS:** put the server behind a TLS-terminating reverse proxy (Caddy/nginx/Traefik)
-> and set `SYNC_COOKIE_SECURE=true` so the web-UI session cookie is HTTPS-only.
+Prefer running without Docker? [`docs/vault-sync.service`](docs/vault-sync.service) is a
+systemd unit example that runs the binary as an unprivileged, dynamically-allocated user with its
+data directory managed by systemd.
+
+> **Behind HTTPS:** the server itself only speaks plain HTTP. Put it behind a TLS-terminating
+> reverse proxy — [`docs/deploy-caddy-example.md`](docs/deploy-caddy-example.md) is a complete
+> Caddy config that terminates TLS, proxies to the loopback port above, and covers when it's safe
+> to set `SYNC_TRUST_PROXY_HEADERS=true`.
 
 ### Configuration (environment variables)
 
