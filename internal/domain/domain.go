@@ -7,7 +7,10 @@
 // package implements those ports.
 package domain
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 // User identifies an authenticated account. IsAdmin gates the admin panel; it is
 // populated on the session path (FindSession) where that gate is enforced.
@@ -47,6 +50,47 @@ type AdminVaultInfo struct {
 	BlobCount    int64
 	BlobBytes    int64
 	LastActivity *time.Time
+}
+
+// OwnerStorageSummary rolls up storage usage across every vault owned by one
+// account, for the admin panel's storage dashboard.
+type OwnerStorageSummary struct {
+	OwnerID    int64
+	OwnerName  string
+	VaultCount int
+	BlobCount  int64
+	BlobBytes  int64
+}
+
+// SummarizeStorageByOwner groups vaults (as already fetched via
+// AdminVaultLister.ListAllVaults) by owner, summing blob counts/bytes into one
+// row per owner, sorted by BlobBytes descending — so the heaviest user is
+// always the first row. Blob storage is not deduplicated across vaults (each
+// vault has its own private blob subtree), so summing BlobBytes across all
+// vaults is an accurate, non-double-counting server-wide total.
+func SummarizeStorageByOwner(vaults []AdminVaultInfo) (byOwner []OwnerStorageSummary, totalBytes int64) {
+	order := make([]int64, 0)
+	byID := make(map[int64]*OwnerStorageSummary)
+	for _, v := range vaults {
+		s, ok := byID[v.OwnerID]
+		if !ok {
+			s = &OwnerStorageSummary{OwnerID: v.OwnerID, OwnerName: v.OwnerName}
+			byID[v.OwnerID] = s
+			order = append(order, v.OwnerID)
+		}
+		s.VaultCount++
+		s.BlobCount += v.BlobCount
+		s.BlobBytes += v.BlobBytes
+		totalBytes += v.BlobBytes
+	}
+	byOwner = make([]OwnerStorageSummary, 0, len(order))
+	for _, id := range order {
+		byOwner = append(byOwner, *byID[id])
+	}
+	sort.SliceStable(byOwner, func(i, j int) bool {
+		return byOwner[i].BlobBytes > byOwner[j].BlobBytes
+	})
+	return byOwner, totalBytes
 }
 
 // StoredOp is one server-sequenced op as pulled from the log.

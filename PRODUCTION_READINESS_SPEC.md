@@ -2111,7 +2111,7 @@ static-user unit variant)
 
 ## P17 — Admin panel: storage usage dashboard (extends P12's disk-growth caveat with an in-app view)
 
-**Category:** observability. **Status:** TODO.
+**Category:** observability. **Status:** DONE.
 
 ### Current state
 
@@ -2240,6 +2240,69 @@ rail.
   vaults, a zero-vault empty-server case) — no DB, no HTTP.
 - No new `go.mod` dependency — `html/template` and hand-written inline SVG
   only.
+
+### Outcome (applied)
+
+- **Chart approach deviates from the recommended default, per explicit user
+  confirmation on the "Decision needed" item:** a CSS `conic-gradient()`
+  donut was built instead of an SVG `stroke-dasharray` donut. The user was
+  asked directly (SVG donut vs. CSS conic-gradient) and chose conic-gradient,
+  accepting the trade-off named in the spec (no native per-segment
+  hover-label the way an SVG `<title>` would give) — the per-owner table
+  next to the chart carries that same information in an already-accessible
+  form, so nothing is lost, just not on the chart itself. Both approaches are
+  equally JS-free and CSP-compliant; only the acceptance criterion's literal
+  wording ("renders as inline SVG") no longer matches verbatim, but its
+  underlying requirements (no `<script>` tag, no CSP relaxation) hold and are
+  test-covered.
+- `internal/domain/domain.go`: added `OwnerStorageSummary` (`OwnerID`,
+  `OwnerName`, `VaultCount`, `BlobCount`, `BlobBytes` — exact shape from the
+  spec) and `SummarizeStorageByOwner(vaults []AdminVaultInfo) (byOwner
+  []OwnerStorageSummary, totalBytes int64)`, placed directly after
+  `AdminVaultInfo` as directed. Groups by `OwnerID`, sums `BlobCount`/
+  `BlobBytes`, returns the per-owner slice sorted by `BlobBytes` descending
+  plus the grand total. Pure function over plain values, no store/HTTP
+  dependency.
+- `internal/domain/domain_test.go` (new): `TestSummarizeStorageByOwnerEmpty`
+  (zero-vault case) and `TestSummarizeStorageByOwnerMultipleVaultsPerOwner`
+  (two owners, one with two vaults — asserts the rollup, the descending sort,
+  and that per-owner bytes sum back to the total).
+- `internal/web/web.go`:
+  - `handleAdmin` (`web.go:341-364`) now runs the existing
+    `adminVaults.ListAllVaults` result through
+    `domain.SummarizeStorageByOwner` and passes `StorageByOwner` and
+    `TotalBlobBytes` into `view` — no second store query.
+  - `view` struct gained those two fields alongside the existing
+    `AdminVaults`.
+  - Added two presentation-only template helpers registered in the
+    `template.FuncMap` next to the existing `fmtTime`/`fmtBytes`: `pctOf(part,
+    total int64) float64` (share of total, 0 if total is 0) and
+    `storageGradient(byOwner []domain.OwnerStorageSummary, total int64)
+    template.CSS`, which builds the `conic-gradient(...)` CSS value from a
+    small fixed 8-color palette cycled by owner index. Returns `template.CSS`
+    (not a plain string) so `html/template`'s CSS-value escaper doesn't
+    mangle the `conic-gradient(...)` function syntax — safe because the value
+    is entirely server-built from numeric data, never from user input.
+  - No new route, no new auth check — reuses `handleAdmin`'s existing
+    `!user.IsAdmin` → 404 gate.
+- `internal/web/templates/admin.html`: new "Storage" block added above the
+  existing vault table (same page, no new route) — a total-bytes headline
+  (`fmtBytes .TotalBlobBytes`), a `conic-gradient` donut `<div>` (decorative,
+  `aria-hidden="true"`, since the adjacent table already carries the same
+  data accessibly), and a per-owner table (owner, vaults, blobs, bytes, % of
+  total) driven by `.StorageByOwner`, already sorted descending.
+- `internal/app/app_test.go`: new `TestAdminStorageDashboard` — full-stack
+  test (real `app.Handler`, real store) with two owners (alice: 1 vault/10
+  bytes; bob: 2 vaults/30 bytes total) confirming: the total-bytes headline
+  reads "40 B" (same source data as the existing per-vault table, so this is
+  a regression-proof identity); the per-owner table appears with both owners
+  and bob (more bytes) sorted above alice; the response contains no
+  `<script` substring; and the `Content-Security-Policy` header is
+  byte-identical to the header `/login` already sends (i.e. this item
+  introduced no CSP change) — mirrors P4's own testing approach per the
+  spec's guidance.
+- No `go.mod` changes — `html/template` and stdlib only, confirmed via `git
+  diff go.mod go.sum` (empty).
 
 ---
 

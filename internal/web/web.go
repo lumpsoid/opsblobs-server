@@ -63,8 +63,10 @@ type Web struct {
 // New parses the templates and returns a ready Web handler.
 func New(deps Deps, cfg *config.Config, log *slog.Logger) (*Web, error) {
 	funcs := template.FuncMap{
-		"fmtTime":  func(t time.Time) string { return t.Format("2006-01-02 15:04") },
-		"fmtBytes": humanBytes,
+		"fmtTime":         func(t time.Time) string { return t.Format("2006-01-02 15:04") },
+		"fmtBytes":        humanBytes,
+		"pctOf":           pctOf,
+		"storageGradient": storageGradient,
 	}
 	pages := []string{"login", "register", "dashboard", "admin"}
 	tpl := make(map[string]*template.Template, len(pages))
@@ -114,7 +116,9 @@ type view struct {
 	Vaults   []domain.VaultInfo
 	NewToken string
 	// admin fields
-	AdminVaults []domain.AdminVaultInfo
+	AdminVaults    []domain.AdminVaultInfo
+	StorageByOwner []domain.OwnerStorageSummary
+	TotalBlobBytes int64
 }
 
 func (web *Web) render(w http.ResponseWriter, page string, v view) {
@@ -354,7 +358,11 @@ func (web *Web) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	if err != nil && web.Log != nil {
 		web.Log.Error("admin list vaults", "err", err)
 	}
-	web.render(w, "admin", view{Title: "Admin", User: user, AdminVaults: vaults})
+	byOwner, totalBytes := domain.SummarizeStorageByOwner(vaults)
+	web.render(w, "admin", view{
+		Title: "Admin", User: user, AdminVaults: vaults,
+		StorageByOwner: byOwner, TotalBlobBytes: totalBytes,
+	})
 }
 
 // handleDeleteVault erases a vault and all its server-side data. It is gated the
@@ -430,4 +438,43 @@ func humanBytes(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// storagePalette cycles a small fixed set of colors across owners in the
+// storage-by-owner donut chart. Presentation only, not a business decision.
+var storagePalette = []string{
+	"#4f7cff", "#2a9d8f", "#e76f51", "#f4a261",
+	"#9b5de5", "#00b4d8", "#ef476f", "#ffd166",
+}
+
+// pctOf returns what percentage part is of total, or 0 if total is 0.
+func pctOf(part, total int64) float64 {
+	if total <= 0 {
+		return 0
+	}
+	return 100 * float64(part) / float64(total)
+}
+
+// storageGradient renders a CSS conic-gradient() value with one color stop
+// per owner, proportional to their share of total. It returns template.CSS
+// (rather than a plain string) because the value is entirely server-built
+// from numeric data, not user input, and html/template's default CSS-value
+// escaping would otherwise mangle the conic-gradient(...) function syntax.
+func storageGradient(byOwner []domain.OwnerStorageSummary, total int64) template.CSS {
+	if total <= 0 || len(byOwner) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("conic-gradient(")
+	var cum float64
+	for i, o := range byOwner {
+		start := cum
+		cum += pctOf(o.BlobBytes, total)
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%s %.4f%% %.4f%%", storagePalette[i%len(storagePalette)], start, cum)
+	}
+	b.WriteString(")")
+	return template.CSS(b.String())
 }

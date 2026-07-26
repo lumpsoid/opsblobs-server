@@ -1,4 +1,27 @@
 {{define "content"}}
+<h2>Storage</h2>
+<p><strong>{{fmtBytes .TotalBlobBytes}}</strong> across all vaults.</p>
+
+{{if .StorageByOwner}}
+<div style="display:flex; gap:1.5rem; align-items:center; flex-wrap:wrap; margin:1rem 0">
+  <div style="flex:0 0 auto; width:140px; height:140px; border-radius:50%; background:{{storageGradient .StorageByOwner .TotalBlobBytes}}" aria-hidden="true"></div>
+  <table style="flex:1 1 260px">
+    <tr><th>Owner</th><th>Vaults</th><th>Blobs</th><th>Bytes</th><th>%</th></tr>
+    {{range .StorageByOwner}}
+    <tr>
+      <td>{{.OwnerName}}</td>
+      <td>{{.VaultCount}}</td>
+      <td>{{.BlobCount}}</td>
+      <td class="muted">{{fmtBytes .BlobBytes}}</td>
+      <td class="muted">{{printf "%.1f" (pctOf .BlobBytes $.TotalBlobBytes)}}%</td>
+    </tr>
+    {{end}}
+  </table>
+</div>
+{{else}}
+<p class="muted">No storage usage yet.</p>
+{{end}}
+
 <h2>Admin · Managed vaults</h2>
 <p class="muted">Every vault on this server, across all accounts. A vault is claimed by the
 first account that touches it. Last activity is the newest write (op); read-only syncs

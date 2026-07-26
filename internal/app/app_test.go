@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/app"
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
+	"github.com/lumpsoid/obsidian-sync-server/internal/domain"
 	"github.com/lumpsoid/obsidian-sync-server/internal/store"
 )
 
@@ -243,6 +245,125 @@ func TestSecurityHeaders(t *testing.T) {
 	resp.Body.Close()
 	if got := resp.Header.Get("Strict-Transport-Security"); got == "" {
 		t.Errorf("/login (secure cfg): Strict-Transport-Security not set")
+	}
+}
+
+// TestAdminStorageDashboard confirms P17's storage dashboard: a total-bytes
+// headline and a per-owner rollup summing to it, rendered with no <script>
+// tag and no change to the CSP header the rest of the web UI already sends.
+func TestAdminStorageDashboard(t *testing.T) {
+	cfg := testConfig(t)
+	st, err := store.Open(cfg.DBPath, cfg.BlobDir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+
+	// alice: one vault, one 10-byte blob. bob: two vaults, 30 bytes total.
+	aliceUsername, _ := domain.NewUsername("alice")
+	alicePassword, _ := domain.NewPassword("password123")
+	alice, err := st.CreateUser(ctx, aliceUsername, alicePassword)
+	if err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+	bobUsername, _ := domain.NewUsername("bob")
+	bobPassword, _ := domain.NewPassword("password123")
+	bob, err := st.CreateUser(ctx, bobUsername, bobPassword)
+	if err != nil {
+		t.Fatalf("create bob: %v", err)
+	}
+	if err := st.PromoteToAdmin(ctx, "alice"); err != nil {
+		t.Fatalf("promote alice: %v", err)
+	}
+
+	writeVault := func(vaultID string, ownerID int64, data []byte) {
+		t.Helper()
+		if err := st.ClaimVault(ctx, vaultID, ownerID); err != nil {
+			t.Fatalf("claim vault %s: %v", vaultID, err)
+		}
+		hash, err := domain.ParseBlobHash(strings.Repeat("a", 64))
+		if err != nil {
+			t.Fatalf("parse hash: %v", err)
+		}
+		if _, err := st.WriteBlob(ctx, vaultID, hash, data); err != nil {
+			t.Fatalf("write blob %s: %v", vaultID, err)
+		}
+		if _, _, err := st.AppendOps(ctx, vaultID, []store.AppendInput{
+			{ClientOpID: "op1", Ciphertext: "ZW5j", BlobRefs: []string{strings.Repeat("a", 64)}},
+		}); err != nil {
+			t.Fatalf("append op %s: %v", vaultID, err)
+		}
+	}
+	writeVault("vault-alice", alice.ID, bytes.Repeat([]byte("x"), 10))
+	writeVault("vault-bob-1", bob.ID, bytes.Repeat([]byte("y"), 20))
+	writeVault("vault-bob-2", bob.ID, bytes.Repeat([]byte("z"), 10))
+
+	handler, err := app.Handler(st, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), "test-version")
+	if err != nil {
+		t.Fatalf("app.Handler: %v", err)
+	}
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	// The reference CSP: whatever /login (untouched by this item) already sends.
+	loginResp, err := http.Get(srv.URL + "/login")
+	if err != nil {
+		t.Fatalf("GET /login: %v", err)
+	}
+	loginResp.Body.Close()
+	wantCSP := loginResp.Header.Get("Content-Security-Policy")
+	if wantCSP == "" {
+		t.Fatal("/login: Content-Security-Policy missing (test setup broken)")
+	}
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	loginPageResp, err := client.PostForm(srv.URL+"/login", url.Values{
+		"username": {"alice"}, "password": {"password123"},
+	})
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	loginPageResp.Body.Close()
+
+	resp, err := client.Get(srv.URL + "/admin")
+	if err != nil {
+		t.Fatalf("GET /admin: %v", err)
+	}
+	html, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin: want 200, got %d\n%s", resp.StatusCode, html)
+	}
+
+	if got := resp.Header.Get("Content-Security-Policy"); got != wantCSP {
+		t.Errorf("/admin Content-Security-Policy = %q, want unchanged %q", got, wantCSP)
+	}
+	if strings.Contains(strings.ToLower(string(html)), "<script") {
+		t.Errorf("/admin page contains a <script> tag:\n%s", html)
+	}
+
+	page := string(html)
+	if !strings.Contains(page, "40 B</strong> across all vaults") {
+		t.Errorf("/admin missing total-bytes headline (want 40 B total):\n%s", page)
+	}
+	if !strings.Contains(page, "bob") || !strings.Contains(page, "alice") {
+		t.Errorf("/admin missing per-owner rows:\n%s", page)
+	}
+	// bob (30 bytes across 2 vaults) must sort above alice (10 bytes, 1 vault)
+	// within the storage-by-owner table specifically (alice, the logged-in
+	// admin, also appears earlier in the page's nav bar — scope the check to
+	// the Storage section so that doesn't produce a false ordering failure).
+	storageStart := strings.Index(page, "<h2>Storage</h2>")
+	storageEnd := strings.Index(page, "<h2>Admin")
+	if storageStart < 0 || storageEnd < 0 || storageEnd < storageStart {
+		t.Fatalf("/admin: could not locate Storage section:\n%s", page)
+	}
+	storageSection := page[storageStart:storageEnd]
+	if strings.Index(storageSection, ">bob<") > strings.Index(storageSection, ">alice<") {
+		t.Errorf("/admin storage table not sorted by bytes descending:\n%s", storageSection)
 	}
 }
 
