@@ -784,7 +784,7 @@ mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 
 ## P6 — No metrics
 
-**Category:** observability. **Status:** TODO.
+**Category:** observability. **Status:** DONE.
 
 ### Current state
 
@@ -872,6 +872,89 @@ mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
   becomes a label.
 - A synthetic panic (P1's test route) increments `panics_total`.
 - No new `go.mod` dependency in the default (hand-rolled) path.
+
+### Outcome (applied)
+
+Both "Decision needed" items were confirmed with the user before
+implementation: hand-rolled exposition (no `client_golang`), and `/metrics`
+left unauthenticated with the "don't expose it on the public vhost"
+documentation note deferred to P10.
+
+- `internal/app/metrics.go` (new): a dependency-free `metrics` collector,
+  stdlib-only (`sync`, `sync/atomic`, `sort`, `strconv`, `strings`, `fmt`,
+  `io`):
+  - `http_requests_total{method,path_group,status}` — counter.
+  - `http_request_duration_seconds{method,path_group}` — histogram, fixed
+    buckets matching Prometheus's own client-library defaults
+    (`durationBuckets`), hand-rolled with one `atomic.Int64` per bucket plus
+    a nanosecond sum and count (no `atomic.Float64` in stdlib, so the sum is
+    accumulated in integer nanoseconds and only converted to seconds when
+    rendered).
+  - `http_request_bytes_total{method,path_group}` /
+    `http_response_bytes_total{method,path_group}` — counters. This is the
+    "simpler" alternative the spec explicitly allowed in place of
+    `blob_bytes_written_total`/`blob_bytes_read_total`: request bytes come
+    from the request's declared `Content-Length` (skipped, not recorded as
+    zero, when unknown/negative), response bytes come from extending
+    `statusWriter` (already tracking status for `logRequests`) with a
+    `bytes int64` field incremented in `Write`. This covers "bytes in/out
+    per route" for every route generically, including blob upload/download,
+    without adding a `BlobStore`-layer hook.
+  - `panics_total` — counter, incremented from `recoverPanic`.
+  - `path_group` is `r.Pattern` (the `http.ServeMux` route pattern, e.g.
+    `/v1/vaults/{vaultId}/preflight`) with the method prefix stripped, per
+    the spec's own recommendation — bounded by the number of registered
+    routes, never the literal request path/vaultId. A request that matches
+    no registered pattern (bare 404, no catch-all route) collapses to the
+    literal string `"unmatched"` rather than echoing the raw path.
+  - `(*metrics).WriteText` renders all four families in Prometheus
+    text-exposition format (`# HELP`/`# TYPE` per family, labels sorted for
+    stable output).
+- `internal/app/app.go`:
+  - `recoverPanic` now takes a `*metrics` parameter (nil-safe) and calls
+    `m.incPanics()` before logging/responding — this is the P1 hook point
+    the spec pointed at.
+  - New `recordMetrics(m, next)` middleware wraps the mux (inside
+    `logRequests`, outside `recoverPanic`, so it still sees the status/
+    pattern of a panic-recovered request): reads `r.Method`, `r.Pattern`,
+    the `statusWriter`'s status and byte count, and the request's
+    `Content-Length`, and calls `m.recordRequest(...)`.
+  - `statusWriter` gained a `bytes int64` field, incremented in `Write`.
+  - `Handler` builds one `*metrics` per server instance, registers
+    `GET /metrics` (unauthenticated, `Content-Type: text/plain;
+    version=0.0.4; charset=utf-8`, serves `m.WriteText`), and rewires the
+    middleware chain to `withRequestID(logRequests(log, recordMetrics(m,
+    recoverPanic(log, m, mux))))`.
+- `internal/app/middleware_test.go`: updated the three existing
+  `recoverPanic(...)` call sites for the new `*metrics` parameter (passing
+  `nil`, matching how they already pass `nil` loggers) — no behavior change
+  to those tests.
+- `internal/app/metrics_test.go` (new):
+  - `TestMetricsSyntheticPanicIncrementsCounter` — the P1-style synthetic
+    panic test: drives a panicking handler through `recoverPanic` wired to a
+    real `*metrics` and asserts `panics_total` goes 0→1 and appears in the
+    rendered text.
+  - `TestRecordMetricsUsesPatternNotLiteralPath` — two requests with
+    different `vaultId` values collapse to one `path_group` series; asserts
+    neither raw vaultId string appears anywhere in the exposition text.
+  - `TestRecordMetricsUnmatchedRoute` — a request against a bare mux with no
+    matching route collapses to `path_group="unmatched"`, and the raw
+    request path never appears in the output.
+  - `TestRecordMetricsTracksBytesAndDuration` — asserts request bytes,
+    response bytes, and the duration histogram count are populated from a
+    real request/response round trip.
+  - `TestMetricsEndpointServesPrometheusFormat` — wires the full `Handler()`
+    stack, scrapes `GET /metrics`, and checks the `Content-Type` and the
+    `# TYPE ... counter`/`histogram` lines for all four metric families.
+  - Manually scraped `/metrics` from the fully-wired `Handler()` in a
+    throwaway `cmd/` program during development (removed afterward) to
+    eyeball the exposition format end-to-end; `promtool` was not available
+    in this environment to run `promtool check metrics` directly, but the
+    output matches the format exactly (paired `# HELP`/`# TYPE` lines,
+    `name{labels} value` bodies, a trailing `+Inf` bucket per histogram).
+- No new `go.mod`/`go.sum` entry.
+- `gofmt -l .` (empty), `go vet ./...`, `go build ./...`, and
+  `go test ./... -race` all pass.
 
 ---
 

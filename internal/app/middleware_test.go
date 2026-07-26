@@ -22,7 +22,7 @@ func TestRecoverPanicReturns500WithJSONBody(t *testing.T) {
 		panic("boom")
 	})
 
-	handler := withRequestID(logRequests(log, recoverPanic(log, panicking)))
+	handler := withRequestID(logRequests(log, recoverPanic(log, nil, panicking)))
 
 	req := httptest.NewRequest(http.MethodGet, "/boom", nil)
 	rec := httptest.NewRecorder()
@@ -75,7 +75,7 @@ func TestRecoverPanicSkipsWriteIfHeaderAlreadySent(t *testing.T) {
 		panic("boom after headers")
 	})
 
-	handler := logRequests(nil, recoverPanic(nil, panicking))
+	handler := logRequests(nil, recoverPanic(nil, nil, panicking))
 
 	req := httptest.NewRequest(http.MethodGet, "/boom", nil)
 	rec := httptest.NewRecorder()
@@ -97,7 +97,7 @@ func TestNonPanickingRequestUnaffected(t *testing.T) {
 		_, _ = w.Write([]byte("fine"))
 	})
 
-	handler := withRequestID(logRequests(log, recoverPanic(log, ok)))
+	handler := withRequestID(logRequests(log, recoverPanic(log, nil, ok)))
 
 	req := httptest.NewRequest(http.MethodGet, "/fine", nil)
 	rec := httptest.NewRecorder()

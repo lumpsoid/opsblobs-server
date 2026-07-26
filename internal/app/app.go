@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"time"
 
 	"github.com/lumpsoid/obsidian-sync-server/internal/config"
@@ -81,7 +82,15 @@ func Handler(st *store.Store, cfg *config.Config, log *slog.Logger) (http.Handle
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	return withRequestID(logRequests(log, recoverPanic(log, mux))), nil
+	m := newMetrics()
+	// Unauthenticated by design: this endpoint is meant to be scraped from a
+	// private network/reverse-proxy admin vhost, never exposed on the public
+	// vhost alongside /v1/ and the web UI (see PRODUCTION_READINESS_SPEC.md P6).
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		m.WriteText(w)
+	})
+	return withRequestID(logRequests(log, recordMetrics(m, recoverPanic(log, m, mux)))), nil
 }
 
 // securityHeaders sets browser-facing security headers on every web UI
@@ -140,14 +149,16 @@ func withRequestID(next http.Handler) http.Handler {
 
 // recoverPanic converts a panicking handler into a logged 500 instead of a
 // silently-closed connection. It sits inside logRequests (so the access log
-// still records the eventual 500) but outside every business handler.
-func recoverPanic(log *slog.Logger, next http.Handler) http.Handler {
+// still records the eventual 500) but outside every business handler. m may
+// be nil (tests exercise this middleware without a metrics collector).
+func recoverPanic(log *slog.Logger, m *metrics, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			rec := recover()
 			if rec == nil {
 				return
 			}
+			m.incPanics()
 			if log != nil {
 				log.Error("panic", "req_id", reqid.FromContext(r.Context()),
 					"path", r.URL.Path, "panic", rec, "stack", string(debug.Stack()))
@@ -166,9 +177,26 @@ func recoverPanic(log *slog.Logger, next http.Handler) http.Handler {
 	})
 }
 
+// recordMetrics wraps next with request counting: it reads r.Pattern (set by
+// http.ServeMux during dispatch inside next, including a panic-recovered
+// request — recoverPanic returns normally after writing the 500, so this
+// still runs) to label every metric with the low-cardinality route pattern
+// rather than the literal request path. m may be nil (tests exercise the
+// stack without a metrics collector).
+func recordMetrics(m *metrics, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, status: 200}
+		next.ServeHTTP(sw, r)
+		m.recordRequest(r.Method, r.Pattern, strconv.Itoa(sw.status),
+			time.Since(start).Seconds(), r.ContentLength, sw.bytes)
+	})
+}
+
 type statusWriter struct {
 	http.ResponseWriter
 	status      int
+	bytes       int64
 	wroteHeader bool
 }
 
@@ -184,5 +212,7 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += int64(n)
+	return n, err
 }
