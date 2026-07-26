@@ -11,6 +11,9 @@ set -euo pipefail
 SERVICE="vault-sync"
 TARGET="/usr/local/bin/vsync-server"
 PREVIOUS="${TARGET}.previous"
+UNIT_PATH="/etc/systemd/system/${SERVICE}.service"
+ENV_DIR="/etc/vault-sync"
+ENV_FILE="${ENV_DIR}/vault-sync.env"
 HEALTHCHECK_TIMEOUT_SECS=30
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -46,15 +49,18 @@ if [ -f "${binary}.sha256" ]; then
 fi
 
 # The healthcheck subcommand loads its config (SYNC_ADDR, etc.) from the
-# process environment, so run it with whatever the systemd unit itself sets
-# rather than assuming the defaults — otherwise a customized SYNC_ADDR in the
-# unit would make a bare invocation check the wrong port.
+# process environment, so run it with whatever the unit's EnvironmentFile
+# sets rather than assuming the defaults — otherwise a customized SYNC_ADDR
+# in $ENV_FILE would make a bare invocation check the wrong port.
 run_healthcheck() {
-  local env_line
-  env_line="$(systemctl show -p Environment --value "$SERVICE" 2>/dev/null || true)"
-  if [ -n "$env_line" ]; then
-    # shellcheck disable=SC2086
-    env $env_line "$TARGET" healthcheck
+  if [ -r "$ENV_FILE" ]; then
+    (
+      set -a
+      # shellcheck disable=SC1090
+      . "$ENV_FILE"
+      set +a
+      "$TARGET" healthcheck
+    )
   else
     "$TARGET" healthcheck
   fi
@@ -79,6 +85,72 @@ restart_service() {
     systemctl enable --now "$SERVICE"
   fi
 }
+
+# deploy-remote.sh ships docs/vault-sync.service next to install.sh; a local
+# `sudo ./scripts/install.sh` run falls back to the checked-out docs/ copy.
+# Either way, install/refresh the unit here so first-time deploys to a fresh
+# host don't need the manual `cp docs/vault-sync.service ...` step.
+unit_file=""
+for candidate in "$script_dir/vault-sync.service" "$script_dir/../docs/vault-sync.service"; do
+  if [ -f "$candidate" ]; then
+    unit_file="$candidate"
+    break
+  fi
+done
+
+install_unit() {
+  if [ -z "$unit_file" ]; then
+    if [ ! -f "$UNIT_PATH" ]; then
+      echo "error: no vault-sync.service found (looked next to install.sh and in docs/) and $UNIT_PATH does not exist" >&2
+      exit 1
+    fi
+    return
+  fi
+
+  if [ ! -f "$UNIT_PATH" ]; then
+    echo "installing systemd unit -> $UNIT_PATH" >&2
+    cp "$unit_file" "$UNIT_PATH"
+    systemctl daemon-reload
+    return
+  fi
+
+  if cmp -s "$unit_file" "$UNIT_PATH"; then
+    return
+  fi
+
+  echo "warning: $UNIT_PATH differs from the shipped unit file ($unit_file)" >&2
+  read -r -p "Overwrite $UNIT_PATH with the shipped version? [y/N] " reply
+  case "$reply" in
+    [yY]*)
+      cp "$unit_file" "$UNIT_PATH"
+      systemctl daemon-reload
+      echo "unit file updated" >&2
+      ;;
+    *)
+      echo "keeping existing unit file" >&2
+      ;;
+  esac
+}
+
+install_env_file() {
+  if [ -f "$ENV_FILE" ]; then
+    return
+  fi
+  echo "creating default environment file -> $ENV_FILE" >&2
+  mkdir -p "$ENV_DIR"
+  cat >"$ENV_FILE" <<'EOF'
+# Runtime environment for vault-sync. systemd EnvironmentFile format:
+# VARIABLE=value per line, '#' comments. See README's env var table for the
+# full list. install.sh creates this file once and never overwrites it
+# again — edit freely, then `systemctl restart vault-sync` to apply.
+SYNC_DATA_DIR=/var/lib/vault-sync
+SYNC_COOKIE_SECURE=true
+EOF
+  chmod 644 "$ENV_FILE"
+}
+
+install_env_file
+install_unit
 
 echo "installing $binary -> $TARGET" >&2
 

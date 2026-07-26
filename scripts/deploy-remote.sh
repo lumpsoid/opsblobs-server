@@ -46,7 +46,10 @@ echo "staging $binary_name -> $user_host:$remote_stage" >&2
 # remote host), so expanding it client-side here is intentional, not a bug.
 # shellcheck disable=SC2029
 ssh "$user_host" "mkdir -p '$remote_stage'"
-scp -p "$binary" "$binary.sha256" "$script_dir/install.sh" "$user_host:$remote_stage/"
+# Ship the systemd unit alongside the binary so install.sh can install it on
+# a fresh host without a separate manual `cp docs/vault-sync.service ...`
+# step — see install.sh for what happens if one is already present there.
+scp -p "$binary" "$binary.sha256" "$script_dir/install.sh" "$script_dir/../docs/vault-sync.service" "$user_host:$remote_stage/"
 
 echo "running install.sh on $user_host (sudo)..." >&2
 # shellcheck disable=SC2029
@@ -58,9 +61,9 @@ fi
 echo "confirming the new version is live on $user_host..." >&2
 ssh "$user_host" '
   port=8080
-  env_line="$(systemctl show -p Environment --value vault-sync 2>/dev/null || true)"
-  if [ -n "$env_line" ]; then
-    addr="$(printf "%s\n" "$env_line" | tr " " "\n" | grep "^SYNC_ADDR=" | cut -d= -f2- || true)"
+  env_file="/etc/vault-sync/vault-sync.env"
+  if [ -r "$env_file" ]; then
+    addr="$(grep "^SYNC_ADDR=" "$env_file" | tail -n1 | cut -d= -f2- || true)"
     if [ -n "$addr" ]; then
       port="${addr##*:}"
     fi

@@ -1,20 +1,27 @@
 # Example systemd unit for operators who don't want Docker.
 #
 # Install:
-#   cp docs/vault-sync.service /etc/systemd/system/vault-sync.service
-#   systemctl daemon-reload
 #   sudo ./scripts/install.sh
 #
 # scripts/install.sh builds the binary (scripts/build.sh, same -ldflags
 # version-stamping as above), installs it to /usr/local/bin/vsync-server,
-# and enables/restarts the unit — rolling back to the previous binary if the
-# new one fails its healthcheck. Upgrading later is the same one command.
+# installs/refreshes this unit at /etc/systemd/system/vault-sync.service if
+# needed (prompting before overwriting a version that's already changed
+# on-host), and enables/restarts the service — rolling back to the previous
+# binary if the new one fails its healthcheck. Upgrading later is the same
+# one command; deploy-remote.sh drives all of this over ssh.
 #
 # DynamicUser=yes + StateDirectory= is systemd's standard way to run as an
 # unprivileged, per-service user without manually creating one or chown-ing
 # a data directory: systemd creates /var/lib/vault-sync owned by that user
 # and keeps it across restarts (but removes it on `systemctl clean`, not on
 # stop/restart).
+#
+# Runtime config lives in /etc/vault-sync/vault-sync.env, not inline here, so
+# operators can tweak SYNC_* vars (see README's env var table) without
+# editing/redeploying this unit file. install.sh creates that file with
+# these two defaults on first install and never touches it again — edit it
+# directly and `systemctl restart vault-sync` to apply changes.
 
 [Unit]
 Description=Vault Sync Server
@@ -22,8 +29,7 @@ After=network.target
 
 [Service]
 ExecStart=/usr/local/bin/vsync-server
-Environment=SYNC_DATA_DIR=/var/lib/vault-sync
-Environment=SYNC_COOKIE_SECURE=true
+EnvironmentFile=/etc/vault-sync/vault-sync.env
 Restart=on-failure
 DynamicUser=yes
 StateDirectory=vault-sync
