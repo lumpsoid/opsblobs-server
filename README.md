@@ -315,6 +315,49 @@ data directory managed by systemd.
 
 ---
 
+## Backup & restore
+
+The database and the blob directory are two independent stores; back each up separately.
+
+**Database.** `server backup -out <path>` writes a consistent snapshot of the live SQLite
+database via `VACUUM INTO`, safe to run while the server keeps serving requests. A naive `cp` of
+the on-disk file while it's being written risks an inconsistent snapshot — the `-wal`/`-shm` files
+need to be captured consistently with the main file, which `VACUUM INTO` handles for you.
+
+```sh
+vsync-server backup -out /backups/vault-sync-$(date +%F).db
+```
+
+**Blobs.** Blobs are immutable-once-written and content-addressed, so a plain filesystem copy is
+safe to run concurrently with the server — no special tooling needed:
+
+```sh
+tar czf /backups/blobs-$(date +%F).tar.gz -C "$SYNC_DATA_DIR" blobs
+```
+
+**Cron example** (daily at 03:00, pruning backups older than 30 days):
+
+```
+0 3 * * * /usr/local/bin/vsync-server backup -out /backups/vault-sync-$(date +\%F).db && \
+          tar czf /backups/blobs-$(date +\%F).tar.gz -C /var/lib/vault-sync blobs && \
+          find /backups -mtime +30 -delete
+```
+
+**Restore.**
+
+1. Stop the server.
+2. Replace `SYNC_DB_PATH` with the backed-up database file, and `SYNC_BLOB_DIR` with the restored
+   blob directory.
+3. Restart.
+
+A DB backup taken at time T and a blob-directory snapshot taken at a slightly different T' can, in
+principle, disagree: a restored op might reference a blob hash the restored blob directory doesn't
+have yet, or vice versa. An extra, unreferenced blob file is harmless. A missing blob referenced by
+a restored op surfaces to the client as a failed pull of that one blob — an inherent property of
+backing up two independent stores, not a bug.
+
+---
+
 ## Resolved v1 decisions
 
 The protocol spec left several questions open for the server build; v1 resolves them as:

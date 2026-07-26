@@ -72,6 +72,22 @@ following for any new business rule:
 7. **P10, P11, P12** — deployment artifacts, backups, and the disk-growth
    caveat — the operational paperwork that makes this a documented, supportable
    release rather than just a hardened binary.
+8. **P13, P14, P15, P16** — added in a later pass, at the user's request:
+   data-portability commands and the maintenance/deploy tooling around the
+   bare-metal (non-Docker) systemd path. Do **P13** (export/import) any time
+   after P11 (it literally reuses P11's `VACUUM INTO` backup mechanism plus a
+   tar of the blob directory). Do **P14** (build/install scripts) before
+   **P15** (remote deploy), since P15's remote path is explicitly designed to
+   invoke P14's `install.sh` rather than duplicate its stop/replace/
+   healthcheck/rollback logic. **P16** (dedicated static system user) is
+   independent and can slot in any time after P10 — it's an opt-in
+   alternative to P10's already-shipped `DynamicUser=yes` default, not a
+   replacement for it, pending the user's confirmation of which should be
+   the documented default.
+9. **P17** — added in the same later pass: an admin-panel storage dashboard.
+   Independent of P13–P16 (pure UI over data the admin panel already
+   fetches); do any time. Deliberately does **not** touch P12's "retain-all,
+   no GC" decision — it's visibility only, same boundary P12 already drew.
 
 ---
 
@@ -1356,7 +1372,7 @@ shell/`curl`/`wget` required inside the `distroless/static-debian12` image.
 
 ## P11 — No backup/restore story
 
-**Category:** ops/deployability. **Status:** TODO.
+**Category:** ops/deployability. **Status:** DONE.
 
 ### Current state
 
@@ -1420,6 +1436,58 @@ loss for every user of that instance.
 - README/docs describe the full backup + restore procedure, including the
   DB-vs-blobs consistency caveat above.
 
+### Outcome (applied)
+
+- `internal/store/backup.go` (new): `func (s *Store) Backup(ctx context.Context,
+  outPath string) error` — `db.ExecContext(ctx, "VACUUM INTO ?", outPath)`,
+  exactly the spec's target shape. No `writeMu` taken around it deliberately:
+  `VACUUM INTO` reads a consistent snapshot through SQLite itself without
+  blocking concurrent writers (that's the whole point — a hot backup that
+  serialized against `writeMu` for its duration would defeat the "no downtime"
+  requirement this item exists for).
+- `cmd/server/backup.go` (new): `server backup -out <path>` subcommand,
+  following the exact shape of `seed.go`/`promote.go`/`healthcheck.go` —
+  `config.Load()`, `store.Open(cfg.DBPath, cfg.BlobDir)`, call the one new
+  method, print a confirmation. No new port was added (mirroring those three
+  existing subcommands, which all call concrete `*store.Store` methods
+  directly rather than through a `domain` port — ports in this codebase
+  narrow the surface `internal/httpapi`/`internal/web`/`internal/app` depend
+  on, not `cmd/server`'s own direct store access).
+- `cmd/server/main.go`: dispatches `server backup ...` alongside the existing
+  subcommands; doc comment at the top of the file updated to list it.
+- The blob directory is intentionally **not** touched by this subcommand — per
+  the target shape, it's backed up separately via a plain file copy/
+  `rsync`/`tar`, documented in the README rather than automated in code, since
+  blobs are immutable-once-written and content-addressed and need no special
+  snapshot mechanism.
+- `README.md`: new `## Backup & restore` section (between the configuration
+  table and "Resolved v1 decisions") covering the DB backup command, the
+  blob-directory `tar` command, a cron example (verbatim from the spec's target
+  shape), the restore procedure (stop → swap `SYNC_DB_PATH`/`SYNC_BLOB_DIR` →
+  restart), and the DB-vs-blobs consistency caveat from the spec's item 2,
+  reworded as operator-facing prose.
+- `internal/store/backup_test.go` (new):
+  `TestBackupProducesConsistentSnapshotUnderConcurrentWrites` — starts a
+  goroutine hammering `AppendOps` against the store in a loop, calls `Backup`
+  concurrently with that goroutine still running, then opens the resulting
+  file as its own `*sql.DB` and asserts `PRAGMA integrity_check` returns
+  `"ok"`. This is the concurrency harness the acceptance criteria asked for,
+  built directly against `internal/store` (reusing the package's existing
+  `newVault`/`AppendInput` test fixtures) rather than the `bench_test.go`
+  blob-fanout pattern specifically, since this needs *writes overlapping a
+  backup call*, not a throughput comparison.
+- Manually verified end-to-end beyond the automated test: built the binary,
+  ran `server seed` against a scratch data dir to populate one user, ran
+  `server backup -out <path>`, and confirmed the output file opens as valid
+  SQLite with `PRAGMA integrity_check` returning `ok` and containing the
+  seeded row; also confirmed `server backup` with no `-out` fails loudly
+  (non-zero exit, no file written) rather than silently no-op-ing.
+- No new `go.mod` dependency — `VACUUM INTO` is a standard SQL statement
+  executed through the existing `database/sql` + `modernc.org/sqlite` stack,
+  no new package.
+- `gofmt -l .` (empty), `go vet ./...`, `go build ./...`, and
+  `go test ./... -race` all pass.
+
 ---
 
 ## P12 — Unbounded blob storage growth (documentation-only caveat)
@@ -1467,6 +1535,457 @@ checkpoints/GC):
   in the course of this item, that's scope creep; stop and confirm with the
   user first (GC was explicitly deferred to v2 in the existing product
   decision record).
+
+---
+
+## P13 — No export/import commands (portable, single-archive data migration)
+
+**Category:** ops/deployability. **Status:** TODO.
+
+### Current state
+
+P11 (above) gives an operator a **hot-backup** mechanism: `server backup -out
+<path>` (`VACUUM INTO`) for the DB, plus documented, separate, manual
+`rsync`/`tar` guidance for `BlobDir`. That's the right shape for "disaster
+recovery on the same box." It is *not* the same job as "move this whole
+instance to a different machine or a different deployment style" (Docker →
+bare-metal systemd, or handing an instance to a different operator, or
+standing up a throwaway copy for support/debugging) — today that requires an
+operator to manually stitch together a DB snapshot and a blob-directory copy
+themselves, get the paths right on the receiving end, and hope they didn't
+mix up two snapshots taken at different times.
+
+### Why it matters
+
+The scripts introduced below in P14/P15 make "move this service to another
+machine" an explicit, first-class workflow (the ssh-push story). That
+workflow needs a single portable artifact to ship, not "copy these two things
+separately and reassemble them correctly by hand" — the exact kind of manual,
+multi-step process that's easy to get wrong under the mild stress of an
+actual migration.
+
+### Target shape
+
+Two new subcommands alongside `seed`/`promote`/`healthcheck`/`backup`
+(`cmd/server/export.go`, `cmd/server/import.go`), dispatched from
+`main.go` the same way:
+
+```
+server export -out /path/to/vault-sync-export.tar
+server import -in /path/to/vault-sync-export.tar [-force]
+```
+
+**`export`:**
+1. Reuse P11's mechanism: `db.ExecContext(ctx, "VACUUM INTO ?", tmpDBPath)`
+   against the already-open store to get a consistent snapshot without
+   downtime.
+2. Walk `cfg.BlobDir` and write every blob file into the archive under a
+   `blobs/` prefix — safe to do concurrently with a running server per P11's
+   own reasoning (blobs are immutable-once-written and content-addressed).
+3. Write a small `manifest.json` into the archive: `{"schema_version": 1,
+   "server_version": "<the running binary's version>", "exported_at":
+   "<RFC3339>", "blob_count": N}` — enough for `import` to sanity-check
+   compatibility and for an operator to eyeball what they're holding.
+4. Bundle `manifest.json` + the vacuumed DB file + `blobs/*` into one
+   `archive/tar` file (stdlib `archive/tar`; no compression — see "Decision
+   needed" below) at `-out`.
+
+**`import`:**
+1. Refuse to run if `cfg.DataDir` already contains a non-empty `DBPath` or a
+   non-empty `BlobDir`, **unless `-force`** is passed — importing must never
+   silently clobber a live instance's data.
+2. Extract the manifest, the DB file to `cfg.DBPath`, and `blobs/*` to
+   `cfg.BlobDir`.
+3. Open the extracted DB and run `PRAGMA integrity_check`; fail loudly (and
+   leave nothing half-imported — extract to a temp dir first, validate, then
+   move into place) if it doesn't come back clean.
+4. Print a summary: manifest's `server_version`/`exported_at`, plus a live
+   count of rows/blobs actually present after import, so the operator has
+   immediate confirmation the import matches what was exported.
+
+### Decision needed (recommended default given)
+
+- **Archive compression.** Recommend **plain `tar`, no gzip** — the blobs
+  are encrypted ciphertext (per this project's whole premise) and don't
+  compress meaningfully, so gzip would spend CPU for negligible size
+  reduction. `archive/tar` alone (no `compress/gzip`) keeps this
+  dependency-free either way, so this is a size/CPU tradeoff, not a
+  complexity one.
+- **Merge vs. fresh-instance-only.** Recommend **fresh-instance-only for
+  v1** — `import` targets an empty `DataDir`, full stop. Merging ops/blobs
+  from two independently-operated instances (id collisions, overlapping
+  vaults, conflicting op sequences) is a materially harder problem than data
+  migration and is out of scope here; note this explicitly in `--help` output
+  and the README so an operator doesn't reach for `import` expecting a merge.
+
+### Acceptance criteria
+
+- Round-trip test: export a populated test store (via the existing
+  `internal/store` test fixtures), `import` into a fresh empty `DataDir`,
+  confirm `PRAGMA integrity_check` passes and every blob file's on-disk
+  content matches its filename hash.
+- `import` without `-force` against a non-empty `DataDir` refuses and exits
+  non-zero without touching anything.
+- No new `go.mod` dependency (`archive/tar` is stdlib; `compress/gzip` only
+  if the compression decision above goes the other way).
+- README/docs gain an "Export/import" section distinguishing this from P11's
+  backup (disaster recovery on the same instance) vs. this (moving/migrating
+  a whole instance).
+
+---
+
+## P14 — Maintenance scripts: build & install a release artifact
+
+**Category:** ops/deployability. **Status:** TODO.
+
+### Current state
+
+There is no `scripts/` directory in the repo today. Building a version-
+stamped binary means hand-typing the `go build -trimpath
+-ldflags="-X main.version=$(git describe ...)"` one-liner from P8/README;
+upgrading a bare-metal systemd deployment (P10, `docs/vault-sync.service`)
+means manually `systemctl stop`, copying a new binary over
+`/usr/local/bin/vsync-server`, and `systemctl start` — with no health check
+and no way back if the new binary is broken.
+
+### Why it matters
+
+The Docker path already has a one-command lifecycle (`docker compose up -d`
+rebuilds/restarts, and P10's `healthcheck` subcommand backs its
+`HEALTHCHECK`). The bare-metal/systemd path has no equivalent — every build
+and every upgrade is a hand-typed, multi-step procedure, which is exactly the
+kind of manual process that silently drifts from what's documented (wrong
+`-ldflags`, forgetting to stop the unit first, no verification the new binary
+actually came up healthy).
+
+### Target shape
+
+Two POSIX shell scripts (no new runtime dependency — plain `sh`/`bash`,
+consistent with the "stdlib-only" philosophy already applied to the Go code):
+
+1. **`scripts/build.sh`** — builds the version-stamped binary using the
+   exact `-ldflags` pattern from P8 (`git describe --tags --always --dirty`),
+   honoring `GOOS`/`GOARCH` env vars for cross-compiling from a dev machine to
+   a different target architecture, output to
+   `dist/vsync-server-<version>-<GOOS>-<GOARCH>` plus a `.sha256` checksum
+   file next to it.
+2. **`scripts/install.sh`** — run **on the target host** as root/sudo. Given
+   a built binary path (built via `scripts/build.sh` first if none is
+   passed):
+   1. Copies the new binary to a temp path *next to* the install target,
+      then atomically `mv`s it into place (`/usr/local/bin/vsync-server`) —
+      a partially-copied binary can never be started.
+   2. Keeps the previous binary as `/usr/local/bin/vsync-server.previous`
+      before overwriting.
+   3. `systemctl restart vault-sync` (or `enable --now` if not yet running).
+   4. Polls the existing `server healthcheck` subcommand (P10,
+      `cmd/server/healthcheck.go`) for up to a fixed timeout (e.g. 30s).
+   5. **On healthcheck failure:** restores `vsync-server.previous` back into
+      place, restarts the service again, and exits non-zero — so a bad
+      upgrade self-heals back to the last-known-good binary instead of
+      leaving the service down.
+
+### Decision needed (recommended default given)
+
+- Cross-compilation target matrix — recommend leaving this to the operator
+  via `GOOS`/`GOARCH` env vars rather than hardcoding a build matrix; this is
+  a single-operator, single-target tool, not a multi-platform release
+  pipeline.
+
+### Acceptance criteria
+
+- `./scripts/build.sh` produces a binary whose `GET /version` matches
+  `git describe --tags --always --dirty` for the checked-out commit.
+- `./scripts/install.sh` on a host with the P10 systemd unit already
+  installed performs a zero-manual-step upgrade.
+- Simulated bad-build test: install a deliberately broken binary (e.g. one
+  that exits immediately) and confirm `install.sh` detects the failed
+  healthcheck and rolls back to the previous binary, leaving the service
+  running the old version and the script exiting non-zero.
+- No new `go.mod` dependency — this item is shell scripts only.
+
+---
+
+## P15 — Remote deploy: ssh-based artifact push for the bare-metal/systemd path
+
+**Category:** ops/deployability. **Status:** TODO.
+
+### Current state
+
+For a Docker/Podman deployment, an operator can build an image locally and
+ship it to a remote host without a registry via `podman save <image> | ssh
+host podman load` (or `podman push`). There is no equivalent for the
+bare-metal/systemd path (P10 + P14) — today, shipping a new build to a remote
+box means manually `scp`-ing a binary and `ssh`-ing in to run through P14's
+`install.sh` by hand.
+
+### Why it matters
+
+This was requested explicitly to give the non-Docker deployment path parity
+with that Podman workflow: one command from a dev machine that builds,
+ships, and safely restarts a remote systemd-managed instance, with the same
+rollback safety `install.sh` already provides locally.
+
+### Target shape
+
+**`scripts/deploy-remote.sh <user@host> [target-goos/target-goarch]`**:
+
+1. Runs `scripts/build.sh` locally, cross-compiled for the remote target
+   (default `linux/amd64` — the common systemd-host case — overridable via
+   the second argument or `GOOS`/`GOARCH` env vars, matching P14).
+2. `scp`s the built binary + its `.sha256` **and** `scripts/install.sh`
+   itself to a staging path on the remote host (e.g.
+   `~/.cache/vault-sync-deploy/`) — the script ships itself alongside the
+   binary on every run rather than assuming the remote host has a git
+   checkout of this repo, so `deploy-remote.sh` has no dependency on how
+   (or whether) the repo is present on the target.
+3. `ssh`es in and invokes the staged `install.sh` remotely (as root/sudo on
+   the remote end) — reusing P14's exact stop/replace/restart/healthcheck/
+   rollback logic rather than duplicating it in a second script.
+4. On completion, `ssh`es in once more to hit `GET /version` over loopback
+   (or curl-equivalent) and prints the result, so the operator gets
+   end-to-end confirmation the *new* version is actually live on the remote
+   host, not just that the script exited 0.
+
+Requires only SSH access with sudo/root on the target (to write
+`/usr/local/bin` and manage the systemd unit) — no push registry, no new
+`go.mod` dependency, no new long-running agent on the remote side.
+
+### Decision needed (recommended default given)
+
+- How `install.sh` reaches the remote host — recommend the deploy script
+  `scp`s it fresh on every run (self-contained, always the current version
+  of the script) rather than assuming a persistent copy or a git checkout on
+  the target.
+- Default remote OS/arch — recommend `linux/amd64` as the default, since
+  that's the overwhelmingly common target for a systemd-managed VPS/home
+  server; explicit override via arguments/env for anything else (e.g.
+  `linux/arm64` for a Raspberry Pi).
+
+### Acceptance criteria
+
+- From a dev machine, `./scripts/deploy-remote.sh admin@vault.example.com`
+  results in the remote systemd service running the newly built binary,
+  confirmed via the script's own printed `/version` check at the end.
+- A deliberately broken build pushed to the remote triggers the exact same
+  rollback path as P14's local `install.sh` (since it's the same script,
+  just invoked over ssh) — the remote service ends up back on the previous
+  binary, and `deploy-remote.sh` exits non-zero.
+- No new `go.mod` dependency — this item is shell scripts (`scp`/`ssh`) only.
+
+---
+
+## P16 — Dedicated static system user for systemd, plus a one-shot setup script
+
+**Category:** ops/deployability. **Status:** TODO.
+
+### Current state
+
+`docs/vault-sync.service` (P10) uses `DynamicUser=yes` + `StateDirectory=
+vault-sync` — systemd's zero-setup way to run unprivileged without an
+operator having to create a user or `chown` a data directory by hand. This
+was the deliberate, already-shipped P10 choice and is not wrong. But it has
+no fixed, stable account for the workflows just introduced above: a cron job
+running `server backup`/`server export` (P11/P13) as a known user, an SSH
+key on the remote-deploy path (P15) restricted via `authorized_keys`
+`command=` to only what `install.sh` needs, or an operator wanting to
+`chown`/inspect `/var/lib/vault-sync` predictably by hand.
+
+### Why it matters
+
+This is a deliberate step *up* in operational maturity for operators who
+want it — not a bug fix, and not something that should silently replace
+P10's existing zero-setup default for operators who don't need it.
+
+### Target shape
+
+1. **`docs/vault-sync-static-user.service`** (new file, sibling to the
+   existing `docs/vault-sync.service`): identical hardening flags
+   (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
+   `PrivateTmp=yes`, `Restart=on-failure`), but `User=vault-sync` /
+   `Group=vault-sync` in place of `DynamicUser=yes`, and no `StateDirectory=`
+   (the directory is pre-created by the setup script below, not
+   systemd-managed).
+2. **`scripts/setup-server.sh`** (run once, as root, on a fresh host;
+   idempotent — safe to re-run):
+   - Default mode: no-op beyond what P10 already documents (`DynamicUser`
+     needs no user/directory setup) — this script's main job is the opt-in
+     path below.
+   - `--static-user` flag: creates the `vault-sync` system user/group if
+     absent (`useradd --system --no-create-home --shell /usr/sbin/nologin
+     vault-sync`), creates `/var/lib/vault-sync` owned by
+     `vault-sync:vault-sync` mode `0750` if missing, installs
+     `docs/vault-sync-static-user.service` (instead of the `DynamicUser`
+     variant) to `/etc/systemd/system/vault-sync.service`.
+   - Either mode: `systemctl daemon-reload` and `systemctl enable
+     vault-sync` — deliberately **not** `--now`, since a fresh host has no
+     binary installed yet at setup time; starting would just crash-loop.
+     Bringing it up is P14's `install.sh` job, run right after this script.
+   - Idempotency check: `id vault-sync` / file-existence checks before any
+     creation step, so re-running the script twice produces no errors and no
+     duplicate state.
+
+### Decision needed (blocking — confirm with the user before writing the
+static-user unit variant)
+
+- **Which mode should be the documented default going forward:** keep
+  `DynamicUser=yes` (P10's existing, already-shipped choice, zero setup) as
+  the primary documented path and offer `--static-user` as an opt-in for
+  operators who want the stable-account benefits above; or make
+  `--static-user` the new default given the cron/ssh-key use cases P11/P13/
+  P15 just introduced. Recommended: **keep `DynamicUser` as the default**,
+  offer `--static-user` as opt-in — most operators don't need cron backups or
+  restricted deploy keys on day one, and P10 already documented and shipped
+  the simpler path.
+
+### Acceptance criteria
+
+- Fresh-host run of `scripts/setup-server.sh` (default mode, no flag)
+  changes nothing beyond what P10 already requires — confirms this script is
+  additive, not a silent behavior change for existing operators.
+- Fresh-host run of `scripts/setup-server.sh --static-user` results in
+  `id vault-sync` succeeding, `/var/lib/vault-sync` owned by that user, and
+  `systemctl status vault-sync` showing `enabled`/`inactive` (not started,
+  no binary yet) — then `scripts/install.sh` (P14) brings it to `active`
+  running as `vault-sync` instead of a dynamic user.
+- Re-running either mode a second time is a no-op (no duplicate-user errors,
+  no changed ownership on already-correct directories).
+- No new `go.mod` dependency — this item is a systemd unit file plus a shell
+  script.
+
+---
+
+## P17 — Admin panel: storage usage dashboard (extends P12's disk-growth caveat with an in-app view)
+
+**Category:** observability. **Status:** TODO.
+
+### Current state
+
+`internal/web/templates/admin.html` (backed by `domain.AdminVaultLister` /
+`store.ListAllVaults`, `internal/store/oplog.go:91-119`) already renders one
+row per vault with `OwnerName`, `BlobCount`, and `BlobBytes` — the raw data
+this item needs already exists and is already fetched on every `/admin`
+load. But there is:
+- **No total.** Nothing sums `BlobBytes` across all vaults into a single
+  "the server is using N GB" figure — an operator has to eyeball-add a
+  column themselves.
+- **No per-owner rollup.** An account with several vaults has its usage
+  scattered across N separate rows with no subtotal — "who is using the most
+  space" isn't answerable without manually grouping rows by `OwnerName`.
+- **No visual.** A table of numbers doesn't answer "at a glance" the way a
+  proportion/chart does — exactly the kind of gap P12 named ("nothing
+  currently tells an operator how fast to expect disk usage to grow or what
+  to monitor") but only closed with a *documentation* note, not an in-app
+  view for someone who already has the admin panel open.
+
+Blob storage is **not deduplicated across vaults** — confirmed via
+`internal/store/blobs.go:26-37` (`vaultBlobDir` hashes the vault ID into a
+private subtree per vault; `blobPath` fans out under that) — so summing each
+vault's `BlobBytes` across all vaults gives an accurate total server-wide
+byte count with no cross-vault double-counting to worry about.
+
+### Why it matters
+
+This is the same underlying concern P12 raised (retain-all-in-v1 means
+storage only grows, so operators need to know where it's going), made
+actionable in the one place an operator already looks (the admin panel)
+instead of a one-time README note they read once at setup and never again.
+This item is explicitly **visibility only** — it does not touch P12's
+"retain-all, no GC" decision, and does not add any deletion/expiry logic; if
+implementing this item tempts anyone toward adding GC/expiry, that's scope
+creep — stop and confirm with the user first, exactly per P12's own guard
+rail.
+
+### Target shape
+
+1. **Aggregation (pure, unit-testable with plain values — matches the
+   "Testable with plain values" house rule even though this isn't a
+   limit/threshold decision):** a small function, e.g.
+   `domain.SummarizeStorageByOwner(vaults []AdminVaultInfo) (byOwner
+   []OwnerStorageSummary, totalBytes int64)` in `internal/domain/domain.go`
+   (next to `AdminVaultInfo`), where:
+   ```go
+   type OwnerStorageSummary struct {
+       OwnerID    int64
+       OwnerName  string
+       VaultCount int
+       BlobCount  int64
+       BlobBytes  int64
+   }
+   ```
+   groups the already-fetched `[]AdminVaultInfo` by `OwnerID`, sums
+   `BlobCount`/`BlobBytes`, and returns the per-owner slice **sorted by
+   `BlobBytes` descending** (so "who's using the most" is the first row, no
+   scanning required) alongside the grand total. No new store query or
+   `go.mod` dependency — this operates entirely on data `handleAdmin` already
+   has in memory from the existing `ListAllVaults` call.
+2. **Shell (`web.handleAdmin`, `internal/web/web.go:341-357`):** after the
+   existing `web.adminVaults.ListAllVaults` call, run its result through
+   `domain.SummarizeStorageByOwner` and add two fields to the `view` struct
+   passed to `render`: `StorageByOwner []domain.OwnerStorageSummary` and
+   `TotalBlobBytes int64`.
+3. **Template (`admin.html`):** a new "Storage" block added directly to the
+   existing `/admin` page, above the current vault table — no new route.
+   It's a summary of data `/admin` already fetches in the same request, so a
+   separate page would just mean a second `ListAllVaults` query (or extra
+   plumbing to share the first one) for no benefit; the goal is one glance
+   at the page an operator already has open, not a new place to navigate to.
+   The block itself:
+   - A headline total: `<strong>{{fmtBytes .TotalBlobBytes}}</strong> across
+     all vaults` (`fmtBytes` already exists as a template func — same one
+     the existing per-vault `BlobBytes` column already uses).
+   - A per-owner table (Owner, vaults, blobs, bytes, % of total) driven by
+     `.StorageByOwner`, already sorted descending by the aggregation step.
+   - **A no-JavaScript pie/donut chart**, rendered as inline SVG computed
+     server-side in the template from each owner's percentage of
+     `TotalBlobBytes` (classic `stroke-dasharray`/`stroke-dashoffset` SVG
+     donut segments — one `<circle>` (or `<path>` arc) per owner, cycling
+     through a small fixed color palette, each segment wrapped with a
+     `<title>` element for an accessible/hover label since there's no JS
+     available for a real tooltip).
+   - **This is a hard constraint, not a stylistic choice:** P4's CSP
+     (`internal/app/app.go`, `securityHeaders`) is `default-src 'none'`
+     with no `script-src` override — **no JavaScript charting library can
+     execute on this page at all**, and loosening the CSP to allow one would
+     reverse P4's own explicit reasoning ("there's no JS today, this makes
+     that a *guarantee*, not an accident"). An inline, server-rendered SVG
+     needs no `script-src` grant — it's markup, not a script — so it's the
+     only chart approach compatible with the existing CSP without weakening
+     it. Do not add `unsafe-inline` to `script-src` or a chart `<script>` tag
+     to make this work; if the SVG approach turns out to be insufficient,
+     stop and raise the CSP trade-off with the user explicitly rather than
+     loosening it silently.
+
+### Decision needed (recommended default given)
+
+- **SVG donut vs. CSS `conic-gradient`.** Both are JS-free and CSP-compliant.
+  Recommend the **SVG `stroke-dasharray` donut** over a CSS conic-gradient
+  circle: it supports a per-segment `<title>` (a real, no-JS hover
+  tooltip/accessible name), whereas a conic-gradient `<div>` has no native
+  way to label individual segments. Low-stakes either way — pick whichever
+  is faster to build, this isn't worth deliberating over.
+
+### Acceptance criteria
+
+- `/admin` shows a total-bytes headline equal to the sum of the `Blob size`
+  column already rendered in the existing per-vault table (same source data,
+  so this is a regression-proof identity, not a second independent query
+  that could drift).
+- A per-owner table appears, sorted by bytes descending, and its rows sum to
+  that same total.
+- The chart renders as inline SVG with **no `<script>` tag anywhere on the
+  page** and introduces no new CSP directive/relaxation — confirmed by
+  inspecting the rendered response (mirrors P4's own testing approach, since
+  this environment can't drive a real browser: an `httptest.Server`-driven
+  test asserting the response contains no `<script` substring and the
+  `Content-Security-Policy` header is byte-identical to before this item).
+- Only reachable by an admin — reuses `handleAdmin`'s existing `!user.IsAdmin`
+  gate; no new auth surface, no new route beyond what's already gated.
+- `domain.SummarizeStorageByOwner` is unit-tested with plain
+  `[]domain.AdminVaultInfo` values (multiple owners, an owner with several
+  vaults, a zero-vault empty-server case) — no DB, no HTTP.
+- No new `go.mod` dependency — `html/template` and hand-written inline SVG
+  only.
 
 ---
 

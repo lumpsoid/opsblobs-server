@@ -11,6 +11,9 @@
 //	server healthcheck  exit 0 if this host's own GET /healthz is 200, else
 //	                    non-zero (for Docker/Compose HEALTHCHECK, since the
 //	                    distroless runtime image has no shell/curl/wget)
+//	server backup ..    write a consistent hot-backup snapshot of the database
+//	                    to -out (VACUUM INTO); safe to run while the server
+//	                    keeps serving requests
 package main
 
 import (
@@ -54,6 +57,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		if err := runHealthcheck(); err != nil {
 			log.Error("healthcheck", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "backup" {
+		if err := runBackup(os.Args[2:]); err != nil {
+			log.Error("backup", "err", err)
 			os.Exit(1)
 		}
 		return
